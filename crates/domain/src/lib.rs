@@ -1,5 +1,14 @@
 //! Drover's trading domain: holdings, orders, indicators, and the strategy tree
 //! that turns market data into target weights.
 //!
-//! Nothing in this crate performs I/O. It is empty for now; the domain model
-//! arrives in the next change.
+//! Nothing in this crate performs I/O. The [`broker::Broker`] trait is the only
+//! seam to the outside world: production code implements it over a broker's
+//! REST API, and tests implement it with fakes.
+
+pub mod allocation;
+pub mod broker;
+pub mod model;
+
+pub use model::{
+    Account, AggregateBar, BarsBySymbol, PortfolioAllocation, Position, TargetAllocation, CASH,
+};
