@@ -1,0 +1,348 @@
+//! Price indicators over one symbol's daily bars.
+//!
+//! Bars are descending: `bars[0]` is the most recent close. Every function is
+//! pure. The ones that index into the bars panic when there aren't enough of
+//! them; callers fetch enough history first.
+
+use crate::model::AggregateBar;
+
+const DOUBLE_EQUALS_TOLERANCE: f64 = 0.00001;
+
+/// Simple moving average of the `period` most recent closes.
+///
+/// # Panics
+/// If `bars` holds fewer than `period` bars.
+pub fn sma(bars: &[AggregateBar], period: usize) -> f64 {
+    let mut sum = 0.0;
+    for bar in &bars[..period] {
+        sum += bar.close;
+    }
+    sum / period as f64
+}
+
+/// Rate of change: percent move from `period` bars ago to the latest close.
+///
+/// A close of 0 `period` bars ago gives infinity, or `NaN` if the latest
+/// close is 0 too.
+///
+/// # Panics
+/// If `bars` holds `period` bars or fewer.
+pub fn roc(bars: &[AggregateBar], period: usize) -> f64 {
+    let n_periods_ago = bars[period].close;
+    (bars[0].close - n_periods_ago) / n_periods_ago * 100.0
+}
+
+/// Close price `offset` bars ago (0 = most recent).
+///
+/// # Panics
+/// If `bars` holds `offset` bars or fewer.
+pub fn close(bars: &[AggregateBar], offset: usize) -> f64 {
+    bars[offset].close
+}
+
+/// Cumulative return over `period` bars, in percent. The same formula as
+/// [`roc`], with the same zero-close and panic behavior; strategies name it
+/// separately, so it stays a separate function.
+pub fn cumulative_return(bars: &[AggregateBar], period: usize) -> f64 {
+    let lookback = bars[period].close;
+    (bars[0].close - lookback) / lookback * 100.0
+}
+
+/// Wilder-style RSI over the full bar history:
+/// gains/losses are computed on chronological bars, smoothed with a modified
+/// moving average seeded at the oldest bar, and the last smoothed values form
+/// the relative strength.
+///
+/// Two consequences to keep in mind:
+/// - The smoothing starts at the oldest bar given, not from a `period`-bar
+///   average, so the result depends on how much history is passed in. The
+///   same symbol and period give slightly different values for different
+///   history lengths; a backtest matches a live run only with the same depth.
+/// - With no gains and no losses (flat prices) the result is 0, not 50.
+pub fn rsi(bars: &[AggregateBar], period: usize) -> f64 {
+    let chronological: Vec<f64> = bars.iter().rev().map(|b| b.close).collect();
+
+    let gains = step_diffs(&chronological, |today, yesterday| {
+        if today > yesterday {
+            today - yesterday
+        } else {
+            0.0
+        }
+    });
+    let losses = step_diffs(&chronological, |today, yesterday| {
+        if today < yesterday {
+            yesterday - today
+        } else {
+            0.0
+        }
+    });
+
+    let average_gain = mma(&gains, period).last().copied().unwrap_or(0.0);
+    let average_loss = mma(&losses, period).last().copied().unwrap_or(0.0);
+
+    if double_equals(average_loss, 0.0) {
+        if double_equals(average_gain, 0.0) {
+            0.0
+        } else {
+            100.0
+        }
+    } else {
+        let relative_strength = average_gain / average_loss;
+        100.0 - (100.0 / (1.0 + relative_strength))
+    }
+}
+
+fn step_diffs(closes: &[f64], diff: impl Fn(f64, f64) -> f64) -> Vec<f64> {
+    let mut out = Vec::with_capacity(closes.len());
+    for i in 0..closes.len() {
+        if i == 0 {
+            out.push(0.0);
+        } else {
+            out.push(diff(closes[i], closes[i - 1]));
+        }
+    }
+    out
+}
+
+/// Modified moving average: seeded with the first value, then
+/// `r[i] = (v[i] - r[i-1]) * (1/period) + r[i-1]`.
+fn mma(values: &[f64], bar_count: usize) -> Vec<f64> {
+    let multiplier = 1.0 / bar_count as f64;
+    let mut r: Vec<f64> = Vec::with_capacity(values.len());
+    for (i, v) in values.iter().enumerate() {
+        if i == 0 {
+            r.push(*v);
+        } else {
+            let prev = r[i - 1];
+            r.push((v - prev) * multiplier + prev);
+        }
+    }
+    r
+}
+
+fn double_equals(x: f64, y: f64) -> bool {
+    (x - y).abs() < DOUBLE_EQUALS_TOLERANCE
+}
+
+/// Rounds `original` to `num` decimal places, halves away from zero
+/// (1.235 → "1.24", -1.235 → "-1.24"), and formats it with exactly `num`
+/// places. It rounds the shortest decimal form of the `f64` (what `{}` prints),
+/// not its exact binary value: 1.005 is stored as 1.00499999…, yet gives "1.01".
+/// Infinity and `NaN` format as Rust prints them.
+pub fn trim_decimals(original: f64, num: u32) -> String {
+    use rust_decimal::prelude::*;
+    use std::str::FromStr;
+
+    if !original.is_finite() {
+        return format!("{original:.prec$}", prec = num as usize);
+    }
+    let shortest = format!("{original}");
+    let d = Decimal::from_str(&shortest)
+        .or_else(|_| Decimal::from_scientific(&shortest))
+        .unwrap_or_default();
+    let mut rounded = d.round_dp_with_strategy(num, RoundingStrategy::MidpointAwayFromZero);
+    rounded.rescale(num);
+    rounded.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bars(closes: &[f64]) -> Vec<AggregateBar> {
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| AggregateBar {
+                timestamp: format!("2026-01-{:02}", 30 - i),
+                close: *c,
+                high: *c,
+                low: *c,
+            })
+            .collect()
+    }
+
+    fn assert_close(expected: f64, actual: f64, tolerance: f64) {
+        assert!(
+            (expected - actual).abs() < tolerance,
+            "expected {expected} but was {actual}"
+        );
+    }
+
+    #[test]
+    fn sma_calculates_simple_moving_average() {
+        let b = bars(&[10.0, 20.0, 30.0, 40.0, 50.0]);
+        assert_close(20.0, sma(&b, 3), 1e-5);
+        assert_close(30.0, sma(&b, 5), 1e-5);
+    }
+
+    #[test]
+    fn sma_handles_single_period() {
+        let b = bars(&[25.0]);
+        assert_close(25.0, sma(&b, 1), 1e-5);
+    }
+
+    #[test]
+    fn roc_calculates_rate_of_change() {
+        let b = bars(&[110.0, 105.0, 100.0, 95.0, 90.0]);
+        assert_close(4.76190476, roc(&b, 1), 1e-4);
+        assert_close(22.22222222, roc(&b, 4), 1e-4);
+    }
+
+    #[test]
+    fn roc_handles_negative_rate_of_change() {
+        let b = bars(&[90.0, 95.0, 100.0, 105.0, 110.0]);
+        assert_close(-18.18181818, roc(&b, 4), 1e-4);
+    }
+
+    #[test]
+    fn roc_zero_previous_close_returns_infinity() {
+        let b = bars(&[100.0, 0.0]);
+        let r = roc(&b, 1);
+        assert!(r.is_infinite() && r > 0.0);
+    }
+
+    #[test]
+    fn roc_zero_over_zero_is_nan() {
+        let b = bars(&[0.0, 0.0]);
+        assert!(roc(&b, 1).is_nan());
+    }
+
+    #[test]
+    fn close_returns_price_at_offset() {
+        let b = bars(&[10.0, 20.0, 30.0, 40.0, 50.0]);
+        assert_close(10.0, close(&b, 0), 1e-5);
+        assert_close(30.0, close(&b, 2), 1e-5);
+        assert_close(50.0, close(&b, 4), 1e-5);
+    }
+
+    #[test]
+    fn rsi_above_50_for_upward_trend() {
+        let b = bars(&[
+            50.0, 48.0, 46.0, 44.0, 42.0, 40.0, 38.0, 36.0, 34.0, 32.0, 30.0, 28.0, 26.0, 24.0,
+            22.0,
+        ]);
+        assert!(rsi(&b, 14) > 50.0);
+    }
+
+    #[test]
+    fn rsi_below_50_for_downward_trend() {
+        let b = bars(&[
+            22.0, 24.0, 26.0, 28.0, 30.0, 32.0, 34.0, 36.0, 38.0, 40.0, 42.0, 44.0, 46.0, 48.0,
+            50.0,
+        ]);
+        assert!(rsi(&b, 14) < 50.0);
+    }
+
+    #[test]
+    fn rsi_is_100_when_all_gains() {
+        let b = bars(&[
+            20.0, 19.0, 18.0, 17.0, 16.0, 15.0, 14.0, 13.0, 12.0, 11.0, 10.0, 9.0, 8.0, 7.0, 6.0,
+        ]);
+        assert_close(100.0, rsi(&b, 14), 1e-5);
+    }
+
+    #[test]
+    fn rsi_is_0_when_all_losses() {
+        let b = bars(&[
+            6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0,
+        ]);
+        assert_close(0.0, rsi(&b, 14), 1e-5);
+    }
+
+    #[test]
+    fn rsi_is_0_for_flat_prices() {
+        let b = bars(&[100.0; 15]);
+        assert_close(0.0, rsi(&b, 14), 1e-5);
+    }
+
+    #[test]
+    fn rsi_within_range_for_mixed_data() {
+        let b = bars(&[
+            45.0, 44.0, 46.0, 43.0, 47.0, 42.0, 48.0, 41.0, 49.0, 40.0, 50.0, 39.0, 51.0, 38.0,
+            52.0,
+        ]);
+        let r = rsi(&b, 14);
+        assert!(r > 0.0 && r < 100.0);
+    }
+
+    #[test]
+    fn rsi_around_50_for_balanced_data() {
+        let b = bars(&[
+            50.0, 48.0, 52.0, 46.0, 54.0, 44.0, 56.0, 42.0, 58.0, 40.0, 60.0, 38.0, 62.0, 36.0,
+            64.0,
+        ]);
+        let r = rsi(&b, 14);
+        assert!((40.0..=60.0).contains(&r), "expected ~50, was {r}");
+    }
+
+    #[test]
+    fn rsi_handles_small_period() {
+        let b = bars(&[103.0, 102.0, 101.0]);
+        let r = rsi(&b, 2);
+        assert!((0.0..=100.0).contains(&r));
+    }
+
+    #[test]
+    fn cumulative_return_positive() {
+        let b = bars(&[115.0, 110.0, 105.0, 100.0]);
+        assert_close(15.0, cumulative_return(&b, 3), 1e-5);
+    }
+
+    #[test]
+    fn cumulative_return_negative() {
+        let b = bars(&[85.0, 90.0, 95.0, 100.0]);
+        assert_close(-15.0, cumulative_return(&b, 3), 1e-5);
+    }
+
+    #[test]
+    fn cumulative_return_zero_when_no_change() {
+        let b = bars(&[100.0, 105.0, 95.0, 100.0]);
+        assert_close(0.0, cumulative_return(&b, 3), 1e-5);
+    }
+
+    #[test]
+    fn cumulative_return_period_of_one() {
+        let b = bars(&[110.0, 100.0]);
+        assert_close(10.0, cumulative_return(&b, 1), 1e-5);
+    }
+
+    #[test]
+    fn rsi_depends_on_history_length() {
+        // The smoothing starts at the oldest bar, so trimming old history
+        // changes the value. Pinned exactly: a change here changes strategies.
+        let b = bars(&[
+            52.0, 50.0, 51.0, 49.0, 48.0, 50.0, 47.0, 46.0, 48.0, 45.0, 44.0, 46.0, 43.0, 42.0,
+            44.0, 41.0, 40.0, 42.0, 39.0, 38.0,
+        ]);
+        assert_close(69.7078066649, rsi(&b, 14), 1e-9);
+        assert_close(67.6838150909, rsi(&b[..15], 14), 1e-9);
+    }
+
+    #[test]
+    #[should_panic]
+    fn sma_panics_without_enough_bars() {
+        sma(&bars(&[10.0, 20.0]), 3);
+    }
+
+    #[test]
+    #[should_panic]
+    fn roc_panics_without_enough_bars() {
+        roc(&bars(&[10.0, 20.0]), 2);
+    }
+
+    #[test]
+    fn trim_decimals_rounds_the_printed_value() {
+        assert_eq!("1.01", trim_decimals(1.005, 2));
+        assert_eq!("inf", trim_decimals(f64::INFINITY, 2));
+    }
+
+    #[test]
+    fn trim_decimals_half_up() {
+        assert_eq!("1.24", trim_decimals(1.235, 2));
+        assert_eq!("1.23", trim_decimals(1.234, 2));
+        assert_eq!("100.00", trim_decimals(100.0, 2));
+        assert_eq!("-1.24", trim_decimals(-1.235, 2));
+        assert_eq!("0.123457", trim_decimals(0.1234567, 6));
+    }
+}
