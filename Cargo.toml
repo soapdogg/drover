@@ -14,6 +14,11 @@ publish = false
 # Shared dependency versions. A crate opts in with `name = { workspace = true }`,
 # so every crate in the workspace builds against the same version.
 [workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+rust_decimal = "1"
+rust_decimal_macros = "1"
+serde = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
