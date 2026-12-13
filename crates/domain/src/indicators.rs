@@ -58,7 +58,12 @@ pub fn cumulative_return(bars: &[AggregateBar], period: usize) -> f64 {
 ///   average, so the result depends on how much history is passed in. The
 ///   same symbol and period give slightly different values for different
 ///   history lengths; a backtest matches a live run only with the same depth.
-/// - With no gains and no losses (flat prices) the result is 0, not 50.
+/// - With no gains and no losses (flat prices) the result is 0, not 50. An
+///   empty slice or a single bar gives 0 the same way, so callers check the
+///   length first (the strategy tree requires at least 2 bars).
+/// - "No gains" and "no losses" are tested with a fixed tolerance of 0.00001
+///   in price units, not exactly. For sub-cent prices a real but tiny
+///   average move counts as none, and the result snaps to 0 or 100.
 pub fn rsi(bars: &[AggregateBar], period: usize) -> f64 {
     let chronological: Vec<f64> = bars.iter().rev().map(|b| b.close).collect();
 
@@ -129,6 +134,10 @@ fn double_equals(x: f64, y: f64) -> bool {
 /// places. It rounds the shortest decimal form of the `f64` (what `{}` prints),
 /// not its exact binary value: 1.005 is stored as 1.00499999…, yet gives "1.01".
 /// Infinity and `NaN` format as Rust prints them.
+///
+/// Built on `Decimal`, so it's right only within that type's range: near
+/// 1e28 it drops the decimal places, from about 7.9e28 up it returns zero,
+/// and it keeps at most 28 places. Dollar amounts are far inside all three.
 pub fn trim_decimals(original: f64, num: u32) -> String {
     use rust_decimal::prelude::*;
     use std::str::FromStr;
