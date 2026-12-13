@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/soapdogg/drover"
+publish = false
+
+# Shared dependency versions. A crate opts in with `name = { workspace = true }`,
+# so every crate in the workspace builds against the same version.
+[workspace.dependencies]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

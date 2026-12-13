@@ -1,0 +1,5 @@
+# Pin the compiler so CI and local builds agree. Bump it in its own pull request.
+[toolchain]
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

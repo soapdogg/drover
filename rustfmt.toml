@@ -1,0 +1,2 @@
+# Default rustfmt style. Settings go here only when the whole project agrees on them.
+edition = "2021"
