@@ -10,8 +10,8 @@ taxes. A drover drives a herd to market; this one drives your strategies there.
 - **Honest backtests.** The backtester replays the same code the live jobs run, and reports
   returns after estimated capital-gains tax, not just before.
 
-> **Status:** being moved over from a private project one reviewed pull request at a time.
-> Follow the [Migration milestone](https://github.com/soapdogg/drover/milestone/1) for progress. Not usable yet.
+> **Status:** early. Work toward the first release is tracked in the
+> [v0.1 milestone](https://github.com/soapdogg/drover/milestone/1). Not usable yet.
 
 > **⚠️ This software is meant to place real trades with real money.** It is a personal project,
 > not audited, and comes with no warranty (see [LICENSE](LICENSE)). Nothing here is financial or
