@@ -7,6 +7,7 @@
 
 pub mod allocation;
 pub mod broker;
+pub mod indicators;
 pub mod model;
 
 pub use model::{
