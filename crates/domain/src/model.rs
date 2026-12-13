@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 /// Pseudo-symbol representing uninvested cash in allocation maps.
 pub const CASH: &str = "CASH";
 
-/// One daily price bar. Bars are always handled in DESCENDING timestamp order:
-/// index 0 is the most recent trading day.
+/// One price bar. Daily bars are kept newest first (index 0 is the most
+/// recent trading day); intraday bars oldest first. See [`BarsBySymbol`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AggregateBar {
     pub timestamp: String,

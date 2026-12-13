@@ -15,9 +15,13 @@ pub trait Broker: Send + Sync {
     async fn get_positions(&self) -> anyhow::Result<Vec<Position>>;
 
     /// Places a notional market BUY (day order). Returns the client order id.
+    /// `notional` is in dollars at any precision; the implementation rounds it
+    /// to what the broker accepts (whole cents for Alpaca).
     async fn place_market_buy(&self, symbol: &str, notional: f64) -> anyhow::Result<String>;
 
     /// Places a notional market SELL (day order). Returns the client order id.
+    /// `notional` is in dollars at any precision; the implementation rounds it
+    /// to what the broker accepts (whole cents for Alpaca).
     async fn place_market_sell(&self, symbol: &str, notional: f64) -> anyhow::Result<String>;
 
     /// Closes the entire position.
