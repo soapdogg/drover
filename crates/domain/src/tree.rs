@@ -12,8 +12,10 @@
 //! validates both.
 
 use crate::allocation::{apply_weight, combine_targets};
+use crate::history::History;
 use crate::indicators;
-use crate::model::{AggregateBar, BarsBySymbol, TargetAllocation};
+use crate::model::{AggregateBar, BarsBySymbol, TargetAllocation, CASH};
+use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +28,8 @@ pub enum Node {
     If(IfNode),
     IfAny(IfAnyNode),
     Blend(BlendNode),
+    InverseVol(InverseVolNode),
+    Filter(FilterNode),
 }
 
 /// A leaf: hold these symbols at these weights. Returned as written; the tree
@@ -73,6 +77,68 @@ pub struct BlendNode {
     pub components: Vec<Component>,
 }
 
+/// Weights each component in inverse proportion to the volatility of its daily
+/// returns over the last `period` trading days, so calmer components get more.
+///
+/// Volatility is the population standard deviation of those returns. A
+/// single-fund `weights` leaf earns its fund's returns; any other component
+/// earns, each day, what it would have held as of the close before, so its
+/// history comes from evaluating it as of every one of those days. A component
+/// whose volatility is zero or can't be computed gets no weight; if none can,
+/// they split equally.
+///
+/// On the earlier days it looks back over, an indicator without enough history
+/// is `NaN` (its comparison is false) rather than an error.
+///
+/// ```json
+/// { "type": "inverse_vol", "period": 20, "components": [
+///     { "type": "weights", "weights": { "AAA": 1.0 } },
+///     { "type": "weights", "weights": { "BBB": 1.0 } } ] }
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InverseVolNode {
+    pub period: usize,
+    pub components: Vec<Node>,
+}
+
+/// Holds, in equal parts, the `count` components that rank highest (`top`) or
+/// lowest (`bottom`) on one indicator.
+///
+/// A single-fund `weights` leaf is ranked on its fund's bars, so any indicator
+/// works. Any other component is ranked on the daily returns it would have
+/// earned (see [`InverseVolNode`]), which supports `moving_average_return` and
+/// `cumulative_return`; ranking a sub-strategy by anything else is
+/// [`EvalError::Unsupported`]. A component whose value can't be computed
+/// (too little history, for instance) is left out, today as on earlier days,
+/// and if none can be computed the filter holds nothing: an empty allocation.
+/// On a tie, `top` prefers the later component and `bottom` the earlier one.
+///
+/// ```json
+/// { "type": "filter", "select": "top", "count": 2,
+///   "indicator": "cumulative_return", "period": 20, "components": [
+///     { "type": "weights", "weights": { "AAA": 1.0 } },
+///     { "type": "weights", "weights": { "BBB": 1.0 } },
+///     { "type": "weights", "weights": { "CCC": 1.0 } } ] }
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilterNode {
+    pub select: Select,
+    pub count: usize,
+    pub indicator: IndicatorKind,
+    pub period: usize,
+    pub components: Vec<Node>,
+}
+
+/// Which end of a [`FilterNode`]'s ranking it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Select {
+    Top,
+    Bottom,
+}
+
 /// One weighted part of a [`BlendNode`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,7 +166,7 @@ pub enum Comparator {
 }
 
 impl Comparator {
-    fn compare(&self, left: f64, right: f64) -> bool {
+    pub(crate) fn compare(&self, left: f64, right: f64) -> bool {
         match self {
             Comparator::GreaterThan => left > right,
             Comparator::LessThan => left < right,
@@ -135,7 +201,7 @@ pub enum Operand {
 
 /// The indicators an operand can use; each maps to a function in
 /// [`crate::indicators`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndicatorKind {
     Sma,
@@ -143,6 +209,7 @@ pub enum IndicatorKind {
     Roc,
     Close,
     CumulativeReturn,
+    MovingAverageReturn,
 }
 
 impl IndicatorKind {
@@ -155,6 +222,7 @@ impl IndicatorKind {
             IndicatorKind::Rsi => 2,
             IndicatorKind::Roc | IndicatorKind::CumulativeReturn => period + 1,
             IndicatorKind::Close => period + 1,
+            IndicatorKind::MovingAverageReturn => period + 1,
         }
     }
 
@@ -165,16 +233,18 @@ impl IndicatorKind {
             IndicatorKind::Roc => format!("{symbol} ROC{period}"),
             IndicatorKind::Close => format!("{symbol} Close"),
             IndicatorKind::CumulativeReturn => format!("{symbol} CumulativeReturn{period}"),
+            IndicatorKind::MovingAverageReturn => format!("{symbol} MovingAverageReturn{period}"),
         }
     }
 
-    fn compute(&self, bars: &[AggregateBar], period: usize) -> f64 {
+    pub(crate) fn compute(&self, bars: &[AggregateBar], period: usize) -> f64 {
         match self {
             IndicatorKind::Sma => indicators::sma(bars, period),
             IndicatorKind::Rsi => indicators::rsi(bars, period),
             IndicatorKind::Roc => indicators::roc(bars, period),
             IndicatorKind::Close => indicators::close(bars, period),
             IndicatorKind::CumulativeReturn => indicators::cumulative_return(bars, period),
+            IndicatorKind::MovingAverageReturn => indicators::moving_average_return(bars, period),
         }
     }
 }
@@ -190,6 +260,10 @@ pub enum EvalError {
         needed: usize,
         available: usize,
     },
+    /// A combination the evaluator can't compute, such as a `filter` ranking a
+    /// sub-strategy by an indicator that needs a single fund's prices.
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 /// An operand's computed value and its display title ("AAA RSI10", "Fixed Value").
@@ -350,11 +424,19 @@ impl Node {
         bars: &BarsBySymbol,
     ) -> Result<(TargetAllocation, Trace), EvalError> {
         let mut trace = Trace::default();
-        let allocation = self.walk(bars, &mut trace)?;
+        let mut history = None;
+        let allocation = self.walk(bars, &mut trace, &mut history)?;
         Ok((allocation, trace))
     }
 
-    fn walk(&self, bars: &BarsBySymbol, trace: &mut Trace) -> Result<TargetAllocation, EvalError> {
+    /// `history` is built the first time an `inverse_vol` or `filter` node needs
+    /// to look at earlier days, then shared by every such node in the walk.
+    fn walk<'a>(
+        &self,
+        bars: &'a BarsBySymbol,
+        trace: &mut Trace,
+        history: &mut Option<History<'a>>,
+    ) -> Result<TargetAllocation, EvalError> {
         match self {
             Node::Weights(WeightsNode { weights }) => {
                 tracing::info!("Reached leaf node with target allocation: {weights:?}");
@@ -382,9 +464,9 @@ impl Node {
                     taken,
                 });
                 if taken {
-                    then.walk(bars, trace)
+                    then.walk(bars, trace, history)
                 } else {
-                    otherwise.walk(bars, trace)
+                    otherwise.walk(bars, trace, history)
                 }
             }
             Node::IfAny(IfAnyNode {
@@ -413,9 +495,9 @@ impl Node {
                     taken,
                 });
                 if taken {
-                    then.walk(bars, trace)
+                    then.walk(bars, trace, history)
                 } else {
-                    otherwise.walk(bars, trace)
+                    otherwise.walk(bars, trace, history)
                 }
             }
             Node::Blend(BlendNode { components }) => {
@@ -424,7 +506,7 @@ impl Node {
                     trace.steps.push(TraceStep::Component {
                         weight: component.weight,
                     });
-                    let result = component.node.walk(bars, trace)?;
+                    let result = component.node.walk(bars, trace, history)?;
                     tracing::info!(
                         "Applying weight {} to {:?}",
                         component.weight,
@@ -441,12 +523,133 @@ impl Node {
                     symbols_to_percentages: combined,
                 })
             }
+            Node::InverseVol(n) => {
+                let weights = history
+                    .get_or_insert_with(|| History::new(bars))
+                    .inverse_vol_weights(n, 0)?;
+                tracing::info!(
+                    "Inverse volatility over {} days: weights {weights:?}",
+                    n.period
+                );
+                let parts: Vec<(&Node, Decimal)> = n
+                    .components
+                    .iter()
+                    .zip(weights)
+                    .filter(|(_, w)| *w > 0.0)
+                    .map(|(c, w)| (c, Decimal::from_f64(w).unwrap_or(Decimal::ZERO)))
+                    .collect();
+                Self::walk_parts(&parts, bars, trace, history)
+            }
+            Node::Filter(n) => {
+                let picked = history
+                    .get_or_insert_with(|| History::new(bars))
+                    .filter_picks(n, 0)?;
+                tracing::info!(
+                    "Filter {:?} {} by {:?} {}: picked components {picked:?}",
+                    n.select,
+                    n.count,
+                    n.indicator,
+                    n.period
+                );
+                let parts: Vec<(&Node, Decimal)> = match picked.len() {
+                    0 => Vec::new(),
+                    k => {
+                        let weight = Decimal::ONE / Decimal::from(k as u64);
+                        picked.iter().map(|&i| (&n.components[i], weight)).collect()
+                    }
+                };
+                Self::walk_parts(&parts, bars, trace, history)
+            }
+        }
+    }
+
+    /// Today's allocation for weighted components, marked in the trace the way
+    /// a blend's are.
+    fn walk_parts<'a>(
+        parts: &[(&Node, Decimal)],
+        bars: &'a BarsBySymbol,
+        trace: &mut Trace,
+        history: &mut Option<History<'a>>,
+    ) -> Result<TargetAllocation, EvalError> {
+        let mut weighted = Vec::with_capacity(parts.len());
+        for (node, weight) in parts {
+            trace.steps.push(TraceStep::Component { weight: *weight });
+            let result = node.walk(bars, trace, history)?;
+            weighted.push(apply_weight(&result.symbols_to_percentages, *weight));
+        }
+        Ok(TargetAllocation {
+            symbols_to_percentages: combine_targets(&weighted),
+        })
+    }
+
+    /// The one fund this node holds, when it is a `weights` leaf that puts
+    /// everything in a single fund.
+    pub fn single_fund(&self) -> Option<&str> {
+        match self {
+            Node::Weights(w) if w.weights.len() == 1 => {
+                let (symbol, weight) = w.weights.iter().next()?;
+                (*weight == Decimal::ONE && symbol != CASH).then_some(symbol.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Trading days of history (beyond today) the tree reads, counting the
+    /// days `inverse_vol` and `filter` look back over and what their
+    /// components read on each of those days.
+    pub fn history_needed(&self) -> usize {
+        let operand = |op: &Operand| match op {
+            Operand::Indicator {
+                indicator, period, ..
+            } => indicator.min_bars(*period),
+            Operand::Const { .. } => 0,
+        };
+        match self {
+            Node::Weights(_) => 0,
+            Node::If(n) => operand(&n.left)
+                .max(operand(&n.right))
+                .max(n.then.history_needed())
+                .max(n.otherwise.history_needed()),
+            Node::IfAny(n) => n
+                .any
+                .iter()
+                .map(|c| operand(&c.left).max(operand(&c.right)))
+                .max()
+                .unwrap_or(0)
+                .max(n.then.history_needed())
+                .max(n.otherwise.history_needed()),
+            Node::Blend(n) => n
+                .components
+                .iter()
+                .map(|c| c.node.history_needed())
+                .max()
+                .unwrap_or(0),
+            Node::InverseVol(n) => {
+                n.period
+                    + 1
+                    + n.components
+                        .iter()
+                        .map(Node::history_needed)
+                        .max()
+                        .unwrap_or(0)
+            }
+            Node::Filter(n) => {
+                let own = n.indicator.min_bars(n.period).max(n.period + 1);
+                own + n
+                    .components
+                    .iter()
+                    .map(Node::history_needed)
+                    .max()
+                    .unwrap_or(0)
+            }
         }
     }
 
     /// All symbols referenced by indicator operands (the set of bars the
     /// strategy needs fetched). Leaf-weight symbols are intentionally NOT
-    /// included: a symbol the strategy holds but never measures needs no bars.
+    /// included, a symbol the strategy holds but never measures needs no bars,
+    /// except under `inverse_vol` and `filter`: those price their components'
+    /// holdings to measure their returns.
     pub fn indicator_symbols(&self) -> BTreeSet<String> {
         let mut symbols = BTreeSet::new();
         self.collect_indicator_symbols(&mut symbols);
@@ -480,6 +683,13 @@ impl Node {
                     c.node.collect_indicator_symbols(out);
                 }
             }
+            Node::InverseVol(InverseVolNode { components, .. })
+            | Node::Filter(FilterNode { components, .. }) => {
+                for c in components {
+                    c.collect_indicator_symbols(out);
+                    out.extend(c.leaf_symbols().into_iter().filter(|s| s != CASH));
+                }
+            }
         }
     }
 
@@ -504,6 +714,12 @@ impl Node {
             Node::Blend(n) => {
                 for c in &n.components {
                     c.node.collect_leaf_symbols(out);
+                }
+            }
+            Node::InverseVol(InverseVolNode { components, .. })
+            | Node::Filter(FilterNode { components, .. }) => {
+                for c in components {
+                    c.collect_leaf_symbols(out);
                 }
             }
         }
@@ -964,6 +1180,320 @@ mod tests {
                 ("BBB".to_string(), dec!(0.6))
             ])
         );
+    }
+
+    /// Descending daily bars (index 0 newest) with valid dates for up to 336 bars.
+    fn series(closes: &[f64]) -> Vec<AggregateBar> {
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| AggregateBar {
+                timestamp: format!("2026-{:02}-{:02}", 12 - i / 28, 28 - (i % 28)),
+                close: *c,
+                high: *c,
+                low: *c,
+            })
+            .collect()
+    }
+
+    /// Closes (newest first) whose daily returns alternate +r and -r.
+    fn zigzag(r: f64, n: usize) -> Vec<f64> {
+        let mut chronological = vec![100.0];
+        for i in 1..n {
+            let step = if i % 2 == 0 { 1.0 + r } else { 1.0 - r };
+            chronological.push(chronological[i - 1] * step);
+        }
+        chronological.reverse();
+        chronological
+    }
+
+    fn as_f64(w: &BTreeMap<String, Decimal>) -> BTreeMap<String, f64> {
+        use rust_decimal::prelude::ToPrimitive;
+        w.iter()
+            .map(|(k, v)| (k.clone(), v.to_f64().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn inverse_vol_gives_the_calmer_fund_more() {
+        // Returns alternate ±1% and ±2%: volatilities 1% and 2%, so 2/3 and 1/3.
+        let node = parse(
+            r#"{ "type": "inverse_vol", "period": 4, "components": [
+                  { "type": "weights", "weights": { "CALM": 1.0 } },
+                  { "type": "weights", "weights": { "WILD": 1.0 } } ] }"#,
+        );
+        let mut bars = BarsBySymbol::new();
+        bars.insert("CALM".into(), series(&zigzag(0.01, 10)));
+        bars.insert("WILD".into(), series(&zigzag(0.02, 10)));
+        let w = as_f64(&weights(&node, &bars));
+        assert!((w["CALM"] - 2.0 / 3.0).abs() < 1e-9, "{w:?}");
+        assert!((w["WILD"] - 1.0 / 3.0).abs() < 1e-9, "{w:?}");
+    }
+
+    #[test]
+    fn inverse_vol_splits_equally_when_no_volatility_can_be_measured() {
+        let node = parse(
+            r#"{ "type": "inverse_vol", "period": 3, "components": [
+                  { "type": "weights", "weights": { "AAA": 1.0 } },
+                  { "type": "weights", "weights": { "BBB": 1.0 } } ] }"#,
+        );
+        let mut bars = BarsBySymbol::new();
+        bars.insert("AAA".into(), series(&[100.0; 6]));
+        bars.insert("BBB".into(), series(&[50.0; 6]));
+        let w = as_f64(&weights(&node, &bars));
+        assert!((w["AAA"] - 0.5).abs() < 1e-12 && (w["BBB"] - 0.5).abs() < 1e-12);
+    }
+
+    /// SWITCH holds RISE when SIG closes above 50 and FALL otherwise; FLAT
+    /// barely moves. A filter ranks them on the returns they actually earned.
+    const SWITCH_FILTER: &str = r#"{
+      "type": "filter", "select": "top", "count": 1,
+      "indicator": "moving_average_return", "period": 3,
+      "components": [
+        { "type": "if",
+          "left": { "indicator": "close", "symbol": "SIG", "period": 0 },
+          "op": ">", "right": { "const": 50 },
+          "then": { "type": "weights", "weights": { "RISE": 1.0 } },
+          "else": { "type": "weights", "weights": { "FALL": 1.0 } } },
+        { "type": "weights", "weights": { "FLAT": 1.0 } }
+      ] }"#;
+
+    fn switch_bars(sig: &[f64]) -> BarsBySymbol {
+        let mut bars = BarsBySymbol::new();
+        bars.insert("SIG".into(), series(sig));
+        bars.insert(
+            "RISE".into(),
+            series(&[130.0, 120.0, 110.0, 100.0, 90.0, 80.0]),
+        );
+        bars.insert(
+            "FALL".into(),
+            series(&[70.0, 80.0, 90.0, 100.0, 110.0, 120.0]),
+        );
+        bars.insert(
+            "FLAT".into(),
+            series(&[100.3, 100.2, 100.1, 100.0, 99.9, 99.8]),
+        );
+        bars
+    }
+
+    #[test]
+    fn filter_ranks_a_sub_strategy_on_what_it_held_each_day() {
+        // SIG was above 50 every day: the switch held RISE and wins.
+        let bars = switch_bars(&[60.0, 60.0, 60.0, 60.0, 60.0, 60.0]);
+        let node = parse(SWITCH_FILTER);
+        assert_eq!(
+            weights(&node, &bars),
+            BTreeMap::from([("RISE".to_string(), dec!(1))])
+        );
+    }
+
+    #[test]
+    fn filter_does_not_credit_a_sub_strategy_with_todays_choice() {
+        // SIG crosses 50 only today. Today the switch would hold RISE, but on
+        // the days being ranked it held FALL and lost, so FLAT wins.
+        let bars = switch_bars(&[60.0, 40.0, 40.0, 40.0, 40.0, 40.0]);
+        let node = parse(SWITCH_FILTER);
+        assert_eq!(
+            weights(&node, &bars),
+            BTreeMap::from([("FLAT".to_string(), dec!(1))])
+        );
+    }
+
+    #[test]
+    fn filter_ranks_single_funds_on_their_own_bars() {
+        // Lowest 2-day RSI: DOWN fell, the others rose.
+        let node = parse(
+            r#"{ "type": "filter", "select": "bottom", "count": 1, "indicator": "rsi", "period": 2,
+                 "components": [
+                   { "type": "weights", "weights": { "UP": 1.0 } },
+                   { "type": "weights", "weights": { "DOWN": 1.0 } },
+                   { "type": "weights", "weights": { "ALSO_UP": 1.0 } } ] }"#,
+        );
+        let mut bars = BarsBySymbol::new();
+        bars.insert("UP".into(), series(&[104.0, 103.0, 102.0, 101.0]));
+        bars.insert("DOWN".into(), series(&[96.0, 97.0, 98.0, 99.0]));
+        bars.insert("ALSO_UP".into(), series(&[110.0, 105.0, 100.0, 95.0]));
+        assert_eq!(
+            weights(&node, &bars),
+            BTreeMap::from([("DOWN".to_string(), dec!(1))])
+        );
+    }
+
+    #[test]
+    fn filter_holds_its_picks_in_equal_parts() {
+        let node = parse(
+            r#"{ "type": "filter", "select": "top", "count": 2, "indicator": "cumulative_return", "period": 2,
+                 "components": [
+                   { "type": "weights", "weights": { "A": 1.0 } },
+                   { "type": "weights", "weights": { "B": 1.0 } },
+                   { "type": "weights", "weights": { "C": 1.0 } } ] }"#,
+        );
+        let mut bars = BarsBySymbol::new();
+        bars.insert("A".into(), series(&[120.0, 110.0, 100.0]));
+        bars.insert("B".into(), series(&[90.0, 95.0, 100.0]));
+        bars.insert("C".into(), series(&[105.0, 102.0, 100.0]));
+        let w = as_f64(&weights(&node, &bars));
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(
+            (w["A"] - 0.5).abs() < 1e-12 && (w["C"] - 0.5).abs() < 1e-12,
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn moving_average_return_works_as_an_if_operand() {
+        let node = parse(
+            r#"{ "type": "if",
+                 "left": { "indicator": "moving_average_return", "symbol": "AAA", "period": 2 },
+                 "op": ">",
+                 "right": { "indicator": "moving_average_return", "symbol": "BBB", "period": 2 },
+                 "then": { "type": "weights", "weights": { "AAA": 1.0 } },
+                 "else": { "type": "weights", "weights": { "BBB": 1.0 } } }"#,
+        );
+        let mut bars = BarsBySymbol::new();
+        bars.insert("AAA".into(), series(&[121.0, 110.0, 100.0]));
+        bars.insert("BBB".into(), series(&[100.0, 100.0, 100.0]));
+        assert_eq!(
+            weights(&node, &bars),
+            BTreeMap::from([("AAA".to_string(), dec!(1.0))])
+        );
+    }
+
+    #[test]
+    fn inverse_vol_and_filter_fetch_the_funds_they_price() {
+        let node = parse(SWITCH_FILTER);
+        let symbols = node.indicator_symbols();
+        for s in ["SIG", "RISE", "FALL", "FLAT"] {
+            assert!(symbols.contains(s), "{s} missing from {symbols:?}");
+        }
+        // Outside these nodes leaves are still not fetched for indicators.
+        assert!(!parse(GENERIC_TREE).indicator_symbols().contains("HEDGE"));
+    }
+
+    #[test]
+    fn history_needed_stacks_through_nesting() {
+        let node = parse(
+            r#"{ "type": "inverse_vol", "period": 20, "components": [
+                  { "type": "filter", "select": "top", "count": 1,
+                    "indicator": "moving_average_return", "period": 10,
+                    "components": [
+                      { "type": "if",
+                        "left": { "indicator": "sma", "symbol": "AAA", "period": 50 },
+                        "op": ">", "right": { "const": 0 },
+                        "then": { "type": "weights", "weights": { "AAA": 1.0 } },
+                        "else": { "type": "weights", "weights": { "CCC": 1.0 } } },
+                      { "type": "weights", "weights": { "CCC": 1.0 } } ] } ] }"#,
+        );
+        assert_eq!(node.history_needed(), 21 + 11 + 50);
+    }
+
+    #[test]
+    fn trace_marks_each_weighted_component_of_inverse_vol() {
+        let node = parse(
+            r#"{ "type": "inverse_vol", "period": 4, "components": [
+                  { "type": "weights", "weights": { "CALM": 1.0 } },
+                  { "type": "weights", "weights": { "WILD": 1.0 } } ] }"#,
+        );
+        let mut bars = BarsBySymbol::new();
+        bars.insert("CALM".into(), series(&zigzag(0.01, 10)));
+        bars.insert("WILD".into(), series(&zigzag(0.02, 10)));
+        let (_, trace) = node.evaluate_traced(&bars).unwrap();
+        assert_eq!(trace.steps.len(), 4);
+        assert!(matches!(trace.steps[0], TraceStep::Component { .. }));
+        assert!(matches!(trace.steps[1], TraceStep::Leaf { .. }));
+    }
+
+    fn two_funds_filter(select: &str) -> Node {
+        parse(&format!(
+            r#"{{ "type": "filter", "select": "{select}", "count": 1, "indicator": "cumulative_return", "period": 2,
+                 "components": [
+                   {{ "type": "weights", "weights": {{ "AAA": 1.0 }} }},
+                   {{ "type": "weights", "weights": {{ "BBB": 1.0 }} }} ] }}"#
+        ))
+    }
+
+    #[test]
+    fn filter_breaks_ties_toward_the_later_component_for_top_and_the_earlier_for_bottom() {
+        let mut bars = BarsBySymbol::new();
+        bars.insert("AAA".into(), series(&[110.0, 105.0, 100.0]));
+        bars.insert("BBB".into(), series(&[110.0, 105.0, 100.0]));
+        assert_eq!(
+            weights(&two_funds_filter("top"), &bars),
+            BTreeMap::from([("BBB".to_string(), dec!(1))])
+        );
+        assert_eq!(
+            weights(&two_funds_filter("bottom"), &bars),
+            BTreeMap::from([("AAA".to_string(), dec!(1))])
+        );
+    }
+
+    #[test]
+    fn filter_leaves_out_a_component_it_cannot_score() {
+        // BBB rose far more but has too little history for a 2-day return.
+        let mut bars = BarsBySymbol::new();
+        bars.insert("AAA".into(), series(&[101.0, 100.5, 100.0]));
+        bars.insert("BBB".into(), series(&[200.0, 100.0]));
+        assert_eq!(
+            weights(&two_funds_filter("top"), &bars),
+            BTreeMap::from([("AAA".to_string(), dec!(1))])
+        );
+    }
+
+    #[test]
+    fn filter_holds_nothing_when_no_component_can_be_scored() {
+        let mut bars = BarsBySymbol::new();
+        bars.insert("AAA".into(), series(&[101.0, 100.0]));
+        bars.insert("BBB".into(), series(&[200.0, 100.0]));
+        assert!(weights(&two_funds_filter("top"), &bars).is_empty());
+    }
+
+    #[test]
+    fn filter_cannot_rank_a_sub_strategy_by_a_price_indicator() {
+        let node = parse(
+            r#"{ "type": "filter", "select": "top", "count": 1, "indicator": "rsi", "period": 2,
+                 "components": [
+                   { "type": "weights", "weights": { "AAA": 0.5, "BBB": 0.5 } },
+                   { "type": "weights", "weights": { "AAA": 1.0 } } ] }"#,
+        );
+        let mut bars = BarsBySymbol::new();
+        bars.insert("AAA".into(), series(&[103.0, 102.0, 101.0, 100.0]));
+        bars.insert("BBB".into(), series(&[97.0, 98.0, 99.0, 100.0]));
+        assert!(matches!(
+            node.evaluate(&bars),
+            Err(EvalError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn existing_nodes_evaluate_the_same_next_to_new_ones() {
+        // GENERIC_TREE alone, then blended half and half with a filter over
+        // other funds: its half must be exactly half of what it gives alone.
+        let mut bars = BarsBySymbol::new();
+        bars.insert("AAA".into(), series(&[100.0, 90.0, 95.0, 105.0]));
+        bars.insert("BBB".into(), series(&[10.0, 20.0, 30.0, 40.0]));
+        bars.insert("CALM".into(), series(&zigzag(0.01, 10)));
+        bars.insert("WILD".into(), series(&zigzag(0.02, 10)));
+        let alone = weights(&parse(GENERIC_TREE), &bars);
+        let blended = parse(&format!(
+            r#"{{ "type": "blend", "components": [
+                 {{ "weight": 0.5, "node": {GENERIC_TREE} }},
+                 {{ "weight": 0.5, "node": {{ "type": "inverse_vol", "period": 4, "components": [
+                     {{ "type": "weights", "weights": {{ "CALM": 1.0 }} }},
+                     {{ "type": "weights", "weights": {{ "WILD": 1.0 }} }} ] }} }} ] }}"#
+        ));
+        let mixed = weights(&blended, &bars);
+        for (symbol, weight) in &alone {
+            assert_eq!(mixed[symbol], weight * dec!(0.5), "{symbol}");
+        }
+        assert!(mixed.contains_key("CALM") && mixed.contains_key("WILD"));
+    }
+
+    #[test]
+    fn new_node_types_round_trip_through_json() {
+        let node = parse(SWITCH_FILTER);
+        let reparsed: Node = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+        let bars = switch_bars(&[60.0, 40.0, 40.0, 40.0, 40.0, 40.0]);
+        assert_eq!(weights(&node, &bars), weights(&reparsed, &bars));
     }
 
     #[test]

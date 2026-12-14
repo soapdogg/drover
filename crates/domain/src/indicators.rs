@@ -48,6 +48,16 @@ pub fn cumulative_return(bars: &[AggregateBar], period: usize) -> f64 {
     (bars[0].close - lookback) / lookback * 100.0
 }
 
+/// Mean of the `period` most recent daily close-to-close returns, in percent.
+/// Needs `period + 1` bars.
+pub fn moving_average_return(bars: &[AggregateBar], period: usize) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..period {
+        sum += bars[i].close / bars[i + 1].close - 1.0;
+    }
+    sum / period as f64 * 100.0
+}
+
 /// Wilder-style RSI over the full bar history:
 /// gains/losses are computed on chronological bars, smoothed with a modified
 /// moving average seeded at the oldest bar, and the last smoothed values form
@@ -344,6 +354,20 @@ mod tests {
     fn trim_decimals_rounds_the_printed_value() {
         assert_eq!("1.01", trim_decimals(1.005, 2));
         assert_eq!("inf", trim_decimals(f64::INFINITY, 2));
+    }
+
+    #[test]
+    fn moving_average_return_averages_daily_returns_in_percent() {
+        // Newest first: 121 <- 110 <- 100 is +10% then +10%; 100 <- 50 is +100%.
+        let b = bars(&[121.0, 110.0, 100.0, 50.0]);
+        assert_close(10.0, moving_average_return(&b, 2), 1e-9);
+        assert_close(40.0, moving_average_return(&b, 3), 1e-9);
+    }
+
+    #[test]
+    fn moving_average_return_of_a_falling_series_is_negative() {
+        let b = bars(&[90.0, 100.0]);
+        assert_close(-10.0, moving_average_return(&b, 1), 1e-9);
     }
 
     #[test]

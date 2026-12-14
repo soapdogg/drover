@@ -7,6 +7,7 @@
 
 pub mod allocation;
 pub mod broker;
+pub(crate) mod history;
 pub mod indicators;
 pub mod model;
 pub mod tree;
