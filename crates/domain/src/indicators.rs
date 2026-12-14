@@ -48,6 +48,16 @@ pub fn cumulative_return(bars: &[AggregateBar], period: usize) -> f64 {
     (bars[0].close - lookback) / lookback * 100.0
 }
 
+/// Mean of the `period` most recent daily close-to-close returns, in percent.
+/// Needs `period + 1` bars.
+pub fn moving_average_return(bars: &[AggregateBar], period: usize) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..period {
+        sum += bars[i].close / bars[i + 1].close - 1.0;
+    }
+    sum / period as f64 * 100.0
+}
+
 /// Wilder-style RSI over the full bar history:
 /// gains/losses are computed on chronological bars, smoothed with a modified
 /// moving average seeded at the oldest bar, and the last smoothed values form
@@ -152,6 +162,31 @@ pub fn trim_decimals(original: f64, num: u32) -> String {
     let mut rounded = d.round_dp_with_strategy(num, RoundingStrategy::MidpointAwayFromZero);
     rounded.rescale(num);
     rounded.to_string()
+}
+
+/// Population standard deviation of `values`; `NaN` when there are none.
+/// `inverse_vol` uses it as a component's volatility, over its daily returns.
+pub fn population_sd(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n).sqrt()
+}
+
+/// Mean of a series of daily returns (as fractions: 0.01 is 1%), in percent.
+/// [`moving_average_return`] over a return series instead of price bars;
+/// `NaN` for an empty series. `filter` ranks sub-strategies with it.
+pub fn average_return(returns: &[f64]) -> f64 {
+    returns.iter().sum::<f64>() / returns.len() as f64 * 100.0
+}
+
+/// Total return from compounding a series of daily returns (as fractions),
+/// in percent: [`cumulative_return`] over a return series instead of price
+/// bars. 0 for an empty series. `filter` ranks sub-strategies with it.
+pub fn compound_return(returns: &[f64]) -> f64 {
+    (returns.iter().map(|r| 1.0 + r).product::<f64>() - 1.0) * 100.0
 }
 
 #[cfg(test)]
@@ -344,6 +379,42 @@ mod tests {
     fn trim_decimals_rounds_the_printed_value() {
         assert_eq!("1.01", trim_decimals(1.005, 2));
         assert_eq!("inf", trim_decimals(f64::INFINITY, 2));
+    }
+
+    #[test]
+    fn moving_average_return_averages_daily_returns_in_percent() {
+        // Newest first: 121 <- 110 <- 100 is +10% then +10%; 100 <- 50 is +100%.
+        let b = bars(&[121.0, 110.0, 100.0, 50.0]);
+        assert_close(10.0, moving_average_return(&b, 2), 1e-9);
+        assert_close(40.0, moving_average_return(&b, 3), 1e-9);
+    }
+
+    #[test]
+    fn moving_average_return_of_a_falling_series_is_negative() {
+        let b = bars(&[90.0, 100.0]);
+        assert_close(-10.0, moving_average_return(&b, 1), 1e-9);
+    }
+
+    #[test]
+    fn population_sd_of_alternating_returns_is_their_size() {
+        assert_close(0.02, population_sd(&[0.02, -0.02, 0.02, -0.02]), 1e-12);
+        assert_close(0.0, population_sd(&[0.01, 0.01, 0.01]), 1e-12);
+        assert!(population_sd(&[]).is_nan());
+    }
+
+    #[test]
+    fn average_return_is_the_mean_in_percent() {
+        assert_close(10.0, average_return(&[0.1, 0.1]), 1e-9);
+        assert_close(40.0, average_return(&[0.1, 0.1, 1.0]), 1e-9);
+        assert!(average_return(&[]).is_nan());
+    }
+
+    #[test]
+    fn compound_return_compounds_in_percent() {
+        // +10% then +10% is +21%, not +20%.
+        assert_close(21.0, compound_return(&[0.1, 0.1]), 1e-9);
+        assert_close(-19.0, compound_return(&[-0.1, -0.1]), 1e-9);
+        assert_close(0.0, compound_return(&[]), 1e-12);
     }
 
     #[test]
