@@ -35,7 +35,7 @@ const UNKNOWN: &str = "\u{0}unknown";
 /// An allocation as (symbol id, weight) pairs.
 type Alloc = Rc<Vec<(u32, f64)>>;
 
-pub(crate) struct History<'a> {
+pub(crate) struct Lookback<'a> {
     bars: &'a BarsBySymbol,
     /// Every bar date across all funds, newest first. Built on first use.
     days: Option<Vec<&'a str>>,
@@ -51,7 +51,7 @@ fn key(node: &Node) -> usize {
     node as *const Node as usize
 }
 
-impl<'a> History<'a> {
+impl<'a> Lookback<'a> {
     pub(crate) fn new(bars: &'a BarsBySymbol) -> Self {
         Self {
             bars,
@@ -432,7 +432,7 @@ mod tests {
         let mut bars = BarsBySymbol::new();
         bars.insert("AAA".into(), series(&wiggle(0.0, 60)));
         bars.insert("BBB".into(), series(&wiggle(2.0, 60)));
-        let mut history = History::new(&bars);
+        let mut lookback = Lookback::new(&bars);
         let mut distinct = std::collections::BTreeSet::new();
         for d in 0..40 {
             let cut: BarsBySymbol = bars
@@ -440,10 +440,10 @@ mod tests {
                 .map(|(k, v)| (k.clone(), v[d..].to_vec()))
                 .collect();
             let expected = node.evaluate(&cut).unwrap().symbols_to_percentages;
-            let got = history.alloc(&node, d).unwrap();
+            let got = lookback.alloc(&node, d).unwrap();
             let got: std::collections::BTreeMap<String, f64> = got
                 .iter()
-                .map(|(id, w)| (history.names[*id as usize].clone(), *w))
+                .map(|(id, w)| (lookback.names[*id as usize].clone(), *w))
                 .collect();
             assert_eq!(
                 got.len(),
@@ -494,12 +494,12 @@ mod tests {
                 bar("2026-12-01", 100.0),
             ],
         );
-        let mut history = History::new(&bars);
-        let gap = history.id("GAP");
-        assert!((history.fund_return(gap, 0) - 0.1).abs() < 1e-12);
-        assert_eq!(history.fund_return(gap, 1), 0.0);
-        assert!((history.fund_return(gap, 2) - 0.1).abs() < 1e-12);
-        assert!(history.fund_return(gap, 3).is_nan());
+        let mut lookback = Lookback::new(&bars);
+        let gap = lookback.id("GAP");
+        assert!((lookback.fund_return(gap, 0) - 0.1).abs() < 1e-12);
+        assert_eq!(lookback.fund_return(gap, 1), 0.0);
+        assert!((lookback.fund_return(gap, 2) - 0.1).abs() < 1e-12);
+        assert!(lookback.fund_return(gap, 3).is_nan());
     }
 
     #[test]
@@ -507,11 +507,11 @@ mod tests {
         let mut bars = BarsBySymbol::new();
         bars.insert("OLD".into(), series(&[103.0, 102.0, 101.0, 100.0]));
         bars.insert("NEW".into(), series(&[11.0, 10.0]));
-        let mut history = History::new(&bars);
-        let new = history.id("NEW");
-        assert!((history.fund_return(new, 0) - 0.1).abs() < 1e-12);
-        assert!(history.fund_return(new, 1).is_nan());
-        let cash = history.id(CASH);
-        assert_eq!(history.fund_return(cash, 2), 0.0);
+        let mut lookback = Lookback::new(&bars);
+        let new = lookback.id("NEW");
+        assert!((lookback.fund_return(new, 0) - 0.1).abs() < 1e-12);
+        assert!(lookback.fund_return(new, 1).is_nan());
+        let cash = lookback.id(CASH);
+        assert_eq!(lookback.fund_return(cash, 2), 0.0);
     }
 }

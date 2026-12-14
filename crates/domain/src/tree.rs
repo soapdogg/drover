@@ -12,8 +12,8 @@
 //! validates both.
 
 use crate::allocation::{apply_weight, combine_targets};
-use crate::history::History;
 use crate::indicators;
+use crate::lookback::Lookback;
 use crate::model::{AggregateBar, BarsBySymbol, TargetAllocation, CASH};
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
@@ -428,18 +428,18 @@ impl Node {
         bars: &BarsBySymbol,
     ) -> Result<(TargetAllocation, Trace), EvalError> {
         let mut trace = Trace::default();
-        let mut history = None;
-        let allocation = self.walk(bars, &mut trace, &mut history)?;
+        let mut lookback = None;
+        let allocation = self.walk(bars, &mut trace, &mut lookback)?;
         Ok((allocation, trace))
     }
 
-    /// `history` is built the first time an `inverse_vol` or `filter` node needs
+    /// `lookback` is built the first time an `inverse_vol` or `filter` node needs
     /// to look at earlier days, then shared by every such node in the walk.
     fn walk<'a>(
         &self,
         bars: &'a BarsBySymbol,
         trace: &mut Trace,
-        history: &mut Option<History<'a>>,
+        lookback: &mut Option<Lookback<'a>>,
     ) -> Result<TargetAllocation, EvalError> {
         match self {
             Node::Weights(WeightsNode { weights }) => {
@@ -468,9 +468,9 @@ impl Node {
                     taken,
                 });
                 if taken {
-                    then.walk(bars, trace, history)
+                    then.walk(bars, trace, lookback)
                 } else {
-                    otherwise.walk(bars, trace, history)
+                    otherwise.walk(bars, trace, lookback)
                 }
             }
             Node::IfAny(IfAnyNode {
@@ -499,9 +499,9 @@ impl Node {
                     taken,
                 });
                 if taken {
-                    then.walk(bars, trace, history)
+                    then.walk(bars, trace, lookback)
                 } else {
-                    otherwise.walk(bars, trace, history)
+                    otherwise.walk(bars, trace, lookback)
                 }
             }
             Node::Blend(BlendNode { components }) => {
@@ -510,7 +510,7 @@ impl Node {
                     trace.steps.push(TraceStep::Component {
                         weight: component.weight,
                     });
-                    let result = component.node.walk(bars, trace, history)?;
+                    let result = component.node.walk(bars, trace, lookback)?;
                     tracing::info!(
                         "Applying weight {} to {:?}",
                         component.weight,
@@ -528,8 +528,8 @@ impl Node {
                 })
             }
             Node::InverseVol(n) => {
-                let weights = history
-                    .get_or_insert_with(|| History::new(bars))
+                let weights = lookback
+                    .get_or_insert_with(|| Lookback::new(bars))
                     .inverse_vol_weights(n, 0)?;
                 tracing::info!(
                     "Inverse volatility over {} days: weights {weights:?}",
@@ -542,11 +542,11 @@ impl Node {
                     .filter(|(_, w)| *w > 0.0)
                     .map(|(c, w)| (c, Decimal::from_f64(w).unwrap_or(Decimal::ZERO)))
                     .collect();
-                Self::walk_parts(&parts, bars, trace, history)
+                Self::walk_parts(&parts, bars, trace, lookback)
             }
             Node::Filter(n) => {
-                let picked = history
-                    .get_or_insert_with(|| History::new(bars))
+                let picked = lookback
+                    .get_or_insert_with(|| Lookback::new(bars))
                     .filter_picks(n, 0)?;
                 tracing::info!(
                     "Filter {:?} {} by {:?} {}: picked components {picked:?}",
@@ -562,7 +562,7 @@ impl Node {
                         picked.iter().map(|&i| (&n.components[i], weight)).collect()
                     }
                 };
-                Self::walk_parts(&parts, bars, trace, history)
+                Self::walk_parts(&parts, bars, trace, lookback)
             }
         }
     }
@@ -573,12 +573,12 @@ impl Node {
         parts: &[(&Node, Decimal)],
         bars: &'a BarsBySymbol,
         trace: &mut Trace,
-        history: &mut Option<History<'a>>,
+        lookback: &mut Option<Lookback<'a>>,
     ) -> Result<TargetAllocation, EvalError> {
         let mut weighted = Vec::with_capacity(parts.len());
         for (node, weight) in parts {
             trace.steps.push(TraceStep::Component { weight: *weight });
-            let result = node.walk(bars, trace, history)?;
+            let result = node.walk(bars, trace, lookback)?;
             weighted.push(apply_weight(&result.symbols_to_percentages, *weight));
         }
         Ok(TargetAllocation {
