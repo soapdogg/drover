@@ -12,6 +12,13 @@
 //! than an error; today's evaluation still errors on it, as it always has.
 //!
 //! Day `d` counts back from the newest bar date across all funds (`d = 0`).
+//! A fund with no bar on one of those days (a thin trading day, a data gap)
+//! keeps its last close, so it earns 0% that day rather than breaking the
+//! window; only days before its first bar have no return (NaN).
+//!
+//! A `filter` that can't score any component on an earlier day holds
+//! [`UNKNOWN`] that day, a placeholder whose return is NaN. So "couldn't tell"
+//! stays unknown through blends and nesting instead of reading as a flat 0%.
 //! Results are memoised by node and day for the life of one evaluation, so a
 //! sub-tree read by several look-backs is evaluated once per day.
 
@@ -19,6 +26,10 @@ use crate::model::{BarsBySymbol, CASH};
 use crate::tree::{EvalError, FilterNode, IndicatorKind, InverseVolNode, Node, Operand, Select};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+
+/// Placeholder holding for a `filter` that picked nothing on an earlier day.
+/// Not a valid ticker, so it can't collide with a real one.
+const UNKNOWN: &str = "\u{0}unknown";
 
 /// An allocation as (symbol id, weight) pairs.
 type Alloc = Rc<Vec<(u32, f64)>>;
@@ -213,7 +224,13 @@ impl<'a> History<'a> {
             }
             Node::Filter(n) => {
                 let picked = self.filter_picks(n, d)?;
-                let w = 1.0 / picked.len().max(1) as f64;
+                if picked.is_empty() {
+                    let unknown = self.id(UNKNOWN);
+                    let a: Alloc = Rc::new(vec![(unknown, 1.0)]);
+                    self.allocs.insert((key(node), d), a.clone());
+                    return Ok(a);
+                }
+                let w = 1.0 / picked.len() as f64;
                 let mut parts = Vec::with_capacity(picked.len());
                 for i in picked {
                     parts.push((self.alloc(&n.components[i], d)?, w));
@@ -303,10 +320,12 @@ impl<'a> History<'a> {
         let series = self.bars.get(name);
         let r = if name == CASH {
             0.0
+        } else if name == UNKNOWN {
+            f64::NAN
         } else {
             match (self.day(d), self.day(d + 1), series) {
                 (Some(today), Some(before), Some(series)) => {
-                    match (close_on(series, today, d), close_on(series, before, d + 1)) {
+                    match (close_as_of(series, today), close_as_of(series, before)) {
                         (Some(now), Some(then)) => now / then - 1.0,
                         _ => f64::NAN,
                     }
@@ -343,18 +362,11 @@ impl<'a> History<'a> {
     }
 }
 
-/// The fund's close on `day`, if it has a bar that day. Bars run newest first,
-/// so the bar for day `d` usually sits at index `d`.
-fn close_on(series: &[crate::model::AggregateBar], day: &str, d: usize) -> Option<f64> {
-    if let Some(bar) = series.get(d) {
-        if bar.timestamp == day {
-            return Some(bar.close);
-        }
-    }
-    series
-        .binary_search_by(|b| day.cmp(b.timestamp.as_str()))
-        .ok()
-        .map(|i| series[i].close)
+/// The fund's close as of `day`: its bar that day, or its last bar before it
+/// (no trade, no change). `None` before its first bar. Bars run newest first.
+fn close_as_of(series: &[crate::model::AggregateBar], day: &str) -> Option<f64> {
+    let i = series.partition_point(|b| b.timestamp.as_str() > day);
+    series.get(i).map(|b| b.close)
 }
 
 fn population_sd(values: &[f64]) -> f64 {
@@ -464,6 +476,42 @@ mod tests {
             "only {} distinct allocations",
             distinct.len()
         );
+    }
+
+    #[test]
+    fn a_fund_missing_a_bar_keeps_its_last_close() {
+        // GAP has no bar on the middle day: 0% that day, and the next day's
+        // return spans the gap. Before its first bar it still has none.
+        let bar = |day: &str, close: f64| AggregateBar {
+            timestamp: day.to_string(),
+            close,
+            high: close,
+            low: close,
+        };
+        let mut bars = BarsBySymbol::new();
+        bars.insert(
+            "FULL".into(),
+            vec![
+                bar("2026-12-04", 4.0),
+                bar("2026-12-03", 3.0),
+                bar("2026-12-02", 2.0),
+                bar("2026-12-01", 1.0),
+            ],
+        );
+        bars.insert(
+            "GAP".into(),
+            vec![
+                bar("2026-12-04", 121.0),
+                bar("2026-12-02", 110.0),
+                bar("2026-12-01", 100.0),
+            ],
+        );
+        let mut history = History::new(&bars);
+        let gap = history.id("GAP");
+        assert!((history.fund_return(gap, 0) - 0.1).abs() < 1e-12);
+        assert_eq!(history.fund_return(gap, 1), 0.0);
+        assert!((history.fund_return(gap, 2) - 0.1).abs() < 1e-12);
+        assert!(history.fund_return(gap, 3).is_nan());
     }
 
     #[test]

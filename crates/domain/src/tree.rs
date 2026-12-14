@@ -88,7 +88,9 @@ pub struct BlendNode {
 /// they split equally.
 ///
 /// On the earlier days it looks back over, an indicator without enough history
-/// is `NaN` (its comparison is false) rather than an error.
+/// is `NaN` (its comparison is false) rather than an error. A fund with no bar
+/// on one of those days keeps its last close (0% that day), and a nested
+/// `filter` that picked nothing that day counts as unknown, not as flat.
 ///
 /// ```json
 /// { "type": "inverse_vol", "period": 20, "components": [
@@ -113,6 +115,8 @@ pub struct InverseVolNode {
 /// (too little history, for instance) is left out, today as on earlier days,
 /// and if none can be computed the filter holds nothing: an empty allocation.
 /// On a tie, `top` prefers the later component and `bottom` the earlier one.
+/// Returns over days a fund has no bar, and over days a nested `filter`
+/// picked nothing, are handled as described on [`InverseVolNode`].
 ///
 /// ```json
 /// { "type": "filter", "select": "top", "count": 2,
@@ -1462,6 +1466,49 @@ mod tests {
             node.evaluate(&bars),
             Err(EvalError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn inverse_vol_keeps_a_fund_that_missed_a_bar() {
+        // HOLE has no bar on one day in the window. Its last close carries
+        // over, so it stays in with a real volatility instead of dropping out.
+        let mut hole = series(&zigzag(0.02, 10));
+        hole.remove(3);
+        let node = parse(
+            r#"{ "type": "inverse_vol", "period": 4, "components": [
+                  { "type": "weights", "weights": { "CALM": 1.0 } },
+                  { "type": "weights", "weights": { "HOLE": 1.0 } } ] }"#,
+        );
+        let mut bars = BarsBySymbol::new();
+        bars.insert("CALM".into(), series(&zigzag(0.01, 10)));
+        bars.insert("HOLE".into(), hole);
+        let w = as_f64(&weights(&node, &bars));
+        assert!(w["HOLE"] > 0.05 && w["HOLE"] < w["CALM"], "{w:?}");
+    }
+
+    #[test]
+    fn a_nested_filter_that_picked_nothing_counts_as_unknown_not_flat() {
+        // The inner filter's funds have 2 bars, too few for a 3-day return on
+        // any day, so it picks nothing and its history is unknown. Counted as
+        // a flat 0%, it would outrank LOSER (which fell) and leave the outer
+        // filter holding nothing; counted as unknown, it's left out.
+        let node = parse(
+            r#"{ "type": "filter", "select": "top", "count": 1, "indicator": "cumulative_return", "period": 3,
+                 "components": [
+                   { "type": "filter", "select": "top", "count": 1, "indicator": "cumulative_return", "period": 3,
+                     "components": [
+                       { "type": "weights", "weights": { "NEW1": 1.0 } },
+                       { "type": "weights", "weights": { "NEW2": 1.0 } } ] },
+                   { "type": "weights", "weights": { "LOSER": 1.0 } } ] }"#,
+        );
+        let mut bars = BarsBySymbol::new();
+        bars.insert("NEW1".into(), series(&[11.0, 10.0]));
+        bars.insert("NEW2".into(), series(&[21.0, 20.0]));
+        bars.insert("LOSER".into(), series(&[90.0, 94.0, 97.0, 100.0, 102.0]));
+        assert_eq!(
+            weights(&node, &bars),
+            BTreeMap::from([("LOSER".to_string(), dec!(1))])
+        );
     }
 
     #[test]
