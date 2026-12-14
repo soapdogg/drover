@@ -22,6 +22,7 @@
 //! Results are memoised by node and day for the life of one evaluation, so a
 //! sub-tree read by several look-backs is evaluated once per day.
 
+use crate::indicators;
 use crate::model::{BarsBySymbol, CASH};
 use crate::tree::{EvalError, FilterNode, IndicatorKind, InverseVolNode, Node, Operand, Select};
 use std::collections::{HashMap, HashSet};
@@ -73,7 +74,7 @@ impl<'a> History<'a> {
         let mut inverse = Vec::with_capacity(node.components.len());
         for component in &node.components {
             let returns = self.component_returns(component, d, node.period)?;
-            let sd = population_sd(&returns);
+            let sd = indicators::population_sd(&returns);
             inverse.push(if sd > 0.0 && sd.is_finite() {
                 1.0 / sd
             } else {
@@ -121,12 +122,8 @@ impl<'a> History<'a> {
             return Ok(f64::NAN);
         }
         match node.indicator {
-            IndicatorKind::MovingAverageReturn => {
-                Ok(returns.iter().sum::<f64>() / returns.len() as f64 * 100.0)
-            }
-            IndicatorKind::CumulativeReturn => {
-                Ok((returns.iter().map(|r| 1.0 + r).product::<f64>() - 1.0) * 100.0)
-            }
+            IndicatorKind::MovingAverageReturn => Ok(indicators::average_return(&returns)),
+            IndicatorKind::CumulativeReturn => Ok(indicators::compound_return(&returns)),
             other => Err(EvalError::Unsupported(format!(
                 "filter can rank a sub-strategy only by moving_average_return or \
                  cumulative_return, not {other:?}"
@@ -367,15 +364,6 @@ impl<'a> History<'a> {
 fn close_as_of(series: &[crate::model::AggregateBar], day: &str) -> Option<f64> {
     let i = series.partition_point(|b| b.timestamp.as_str() > day);
     series.get(i).map(|b| b.close)
-}
-
-fn population_sd(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        return f64::NAN;
-    }
-    let n = values.len() as f64;
-    let mean = values.iter().sum::<f64>() / n;
-    (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n).sqrt()
 }
 
 #[cfg(test)]
