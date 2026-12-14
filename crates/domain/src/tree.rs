@@ -7,7 +7,9 @@
 //!
 //! The tree checks only that it can compute what it's asked: every symbol it
 //! measures has bars, and enough of them. It doesn't check that weights add up
-//! to 1, in a leaf or across a blend; loading a strategy validates that.
+//! to 1, in a leaf or across a blend, or that periods are sensible (a period of
+//! 0 gives `NaN`, and a huge one can overflow `min_bars`). Loading a strategy
+//! validates both.
 
 use crate::allocation::{apply_weight, combine_targets};
 use crate::indicators;
@@ -35,8 +37,10 @@ pub struct WeightsNode {
 }
 
 /// A gate on one comparison: `then` if `left op right` holds, `else` if not.
-/// A comparison involving `NaN` never holds, so a failed indicator takes
-/// `else`; the trace marks it (see [`TraceCondition::is_degenerate`]).
+/// A failed indicator doesn't stop the walk. `NaN` never compares true, so it
+/// takes `else`; an infinity compares like a huge number, so `inf > x` holds
+/// and takes `then`. Either way the trace marks it (see
+/// [`TraceCondition::is_degenerate`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IfNode {
@@ -206,8 +210,8 @@ pub struct TraceCondition {
     /// `None` when the indicator produced NaN or an infinity — a zero prior
     /// close makes `roc` divide by zero, for instance. Worth representing
     /// rather than smuggling through: every comparison against NaN is `false`,
-    /// so a broken indicator silently takes the `else` branch and looks like a
-    /// deliberate decision. It is also the only encoding `serde_json` can
+    /// and an infinity wins every `>`, so a broken indicator silently picks a
+    /// branch and looks like a deliberate decision. It is also the only encoding `serde_json` can
     /// round-trip, since it writes a bare NaN as `null` and then refuses to
     /// read it back as an `f64`.
     pub left_value: Option<f64>,
@@ -237,8 +241,7 @@ impl TraceCondition {
     }
 
     /// True when either side failed to compute, which makes `holds` misleading:
-    /// the comparison was `false` because the number was NaN, not because the
-    /// market said so.
+    /// it came from a NaN or an infinity, not from the market.
     pub fn is_degenerate(&self) -> bool {
         self.left_value.is_none() || self.right_value.is_none()
     }
@@ -862,6 +865,38 @@ mod tests {
                 assert_eq!(conditions[0].left_value, None);
                 assert!(conditions[0].is_degenerate());
                 assert!(!conditions[0].holds);
+            }
+            other => panic!("expected a gate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_infinite_indicator_can_take_the_then_branch() {
+        // Same broken calculation as above, compared with `>`: +inf beats any
+        // constant, so the gate holds. Still flagged as degenerate.
+        let node = parse(
+            r#"{
+              "type": "if",
+              "left": { "indicator": "roc", "symbol": "AAA", "period": 1 },
+              "op": ">",
+              "right": { "const": 5 },
+              "then": { "type": "weights", "weights": { "RISK_ON": 1.0 } },
+              "else": { "type": "weights", "weights": { "SAFE": 1.0 } }
+            }"#,
+        );
+        let mut bars = BarsBySymbol::new();
+        bars.insert("AAA".into(), bars_of(&[100.0, 0.0]));
+
+        let (allocation, trace) = node.evaluate_traced(&bars).unwrap();
+
+        assert_eq!(
+            allocation.symbols_to_percentages,
+            BTreeMap::from([("RISK_ON".to_string(), dec!(1.0))])
+        );
+        match &trace.steps[0] {
+            TraceStep::Gate { conditions, .. } => {
+                assert!(conditions[0].is_degenerate());
+                assert!(conditions[0].holds);
             }
             other => panic!("expected a gate, got {other:?}"),
         }
