@@ -9,6 +9,7 @@ pub mod allocation;
 pub mod broker;
 pub mod indicators;
 pub mod model;
+pub mod tree;
 
 pub use model::{
     Account, AggregateBar, BarsBySymbol, PortfolioAllocation, Position, TargetAllocation, CASH,
