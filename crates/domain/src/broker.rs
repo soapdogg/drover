@@ -1,6 +1,7 @@
 //! The single seam between domain logic and the outside world.
 
-use crate::model::{Account, BarsBySymbol, CashFlow, Fill, Position};
+use crate::cash::CashMovement;
+use crate::model::{Account, BarsBySymbol, Fill, Position};
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 
@@ -27,9 +28,15 @@ pub trait Broker: Send + Sync {
     /// Closes the entire position.
     async fn liquidate_position(&self, symbol: &str) -> anyhow::Result<()>;
 
-    /// Every deposit and withdrawal booked on/after `date` (YYYY-MM-DD),
-    /// oldest first. Withdrawals carry a negative amount.
-    async fn get_cash_flows(&self, date: &str) -> anyhow::Result<Vec<CashFlow>>;
+    /// Every booked change in cash dated on/after `date` (YYYY-MM-DD), oldest
+    /// first: transfers, fills, fees, dividends, interest. It has to be all of
+    /// them, since cash they don't explain is taken for a withdrawal (see
+    /// [`crate::cash`]).
+    async fn get_cash_movements(&self, date: &str) -> anyhow::Result<Vec<CashMovement>>;
+
+    /// Every booked deposit and withdrawal since the account opened, oldest
+    /// first.
+    async fn get_transfers(&self) -> anyhow::Result<Vec<CashMovement>>;
 
     /// All trade fills on/after `date` (YYYY-MM-DD), for tax-lot reconstruction.
     /// Chronological (oldest first); empty when the account has no fills.
