@@ -12,11 +12,16 @@
 //! daily email, not tax advice, and not a substitute for your broker's 1099.
 
 use crate::model::{Fill, Position};
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Months, NaiveDate};
 use std::collections::{BTreeMap, VecDeque};
 
-/// Lots held longer than this are long-term; at or under, short-term.
-const LONG_TERM_DAYS: i64 = 365;
+/// Long-term means held more than a year: sold after the first anniversary of
+/// the purchase. A sale on the anniversary is still short-term, leap day or not.
+fn is_long_term(acquired: NaiveDate, on: NaiveDate) -> bool {
+    acquired
+        .checked_add_months(Months::new(12))
+        .is_some_and(|anniversary| on > anniversary)
+}
 
 /// Realized (year-to-date) and unrealized capital gains, split by holding term.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,11 +75,25 @@ impl TaxEstimate {
     }
 
     /// Tax on every gain — realized YTD and open unrealized — if liquidated today,
-    /// short-term lots at the configured rate and long-term lots at `long_term_rate`.
-    /// Unlike [`Self::tax_if_liquidated`], this doesn't drop the long-term component.
+    /// short-term gains at the configured rate and long-term gains at
+    /// `long_term_rate`. Unlike [`Self::tax_if_liquidated`], this doesn't drop the
+    /// long-term component.
+    ///
+    /// A net loss on one side offsets a net gain on the other first, as on a tax
+    /// return, and what remains is taxed at the rate of the larger side. Negative
+    /// when the whole book is at a loss.
     pub fn total_tax_if_liquidated(&self, long_term_rate: f64) -> f64 {
-        (self.realized_short_term + self.unrealized_short_term) * self.short_term_rate
-            + (self.realized_long_term + self.unrealized_long_term) * long_term_rate
+        let short = self.realized_short_term + self.unrealized_short_term;
+        let long = self.realized_long_term + self.unrealized_long_term;
+        if short * long >= 0.0 {
+            return short * self.short_term_rate + long * long_term_rate;
+        }
+        let rate = if short.abs() >= long.abs() {
+            self.short_term_rate
+        } else {
+            long_term_rate
+        };
+        (short + long) * rate
     }
 
     /// Blended effective rate the tax bill would claim from total gains if
@@ -114,6 +133,13 @@ pub fn format_rate_label(rate: f64) -> String {
     format!("{}%", trimmed.trim_end_matches('0').trim_end_matches('.'))
 }
 
+/// A fill's direction. Buys order before sells on the same day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Side {
+    Buy,
+    Sell,
+}
+
 #[derive(Debug, Clone)]
 struct Lot {
     quantity: f64,
@@ -121,10 +147,15 @@ struct Lot {
     acquired: NaiveDate,
 }
 
-/// Reconstructs tax lots from `fills` (any order) and reports realized gains for
+/// Reconstructs tax lots from `fills` (any order: same-day buys replay before
+/// same-day sells) and reports realized gains for
 /// the tax year of `today` plus unrealized gains on the still-open lots, priced
 /// at each position's current price. `short_term_rate` is the marginal rate the
 /// dollar estimates are struck at. None when there are no fills.
+///
+/// A fill's side may be in any case, and any `sell…` side (such as
+/// `sell_short`) sells. Its date may be a bare `YYYY-MM-DD` or a timestamp
+/// that starts with one. A fill with neither side nor date readable is skipped.
 pub fn estimate_taxes(
     fills: &[Fill],
     positions: &[Position],
@@ -137,25 +168,42 @@ pub fn estimate_taxes(
     let today = NaiveDate::parse_from_str(today, "%Y-%m-%d").ok()?;
     let year = today.year();
 
-    let mut ordered: Vec<&Fill> = fills.iter().collect();
-    ordered.sort_by(|a, b| a.traded_on.cmp(&b.traded_on));
+    // Fills carry only a date, so on a day with both, buys go first. FIFO sells
+    // the oldest lots first either way; this only keeps a same-day sell from
+    // finding no lot when the input lists it before its buy.
+    let side_of = |fill: &Fill| {
+        let side = fill.side.to_ascii_lowercase();
+        if side == "buy" {
+            Some(Side::Buy)
+        } else if side.starts_with("sell") {
+            Some(Side::Sell)
+        } else {
+            None
+        }
+    };
+    let mut ordered: Vec<(NaiveDate, Side, &Fill)> = fills
+        .iter()
+        .filter_map(|fill| {
+            let day = fill.traded_on.get(..10)?;
+            let date = NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+            Some((date, side_of(fill)?, fill))
+        })
+        .collect();
+    ordered.sort_by_key(|(date, side, _)| (*date, *side));
 
     let mut lots: BTreeMap<String, VecDeque<Lot>> = BTreeMap::new();
     let mut realized_short_term = 0.0;
     let mut realized_long_term = 0.0;
 
-    for fill in ordered {
-        let Ok(date) = NaiveDate::parse_from_str(&fill.traded_on, "%Y-%m-%d") else {
-            continue;
-        };
+    for (date, side, fill) in ordered {
         let queue = lots.entry(fill.symbol.clone()).or_default();
-        match fill.side.as_str() {
-            "buy" => queue.push_back(Lot {
+        match side {
+            Side::Buy => queue.push_back(Lot {
                 quantity: fill.quantity,
                 price: fill.price,
                 acquired: date,
             }),
-            "sell" => {
+            Side::Sell => {
                 let mut remaining = fill.quantity;
                 while remaining > 1e-9 {
                     let Some(lot) = queue.front_mut() else {
@@ -164,7 +212,7 @@ pub fn estimate_taxes(
                     let matched = remaining.min(lot.quantity);
                     let gain = (fill.price - lot.price) * matched;
                     if date.year() == year {
-                        if (date - lot.acquired).num_days() > LONG_TERM_DAYS {
+                        if is_long_term(lot.acquired, date) {
                             realized_long_term += gain;
                         } else {
                             realized_short_term += gain;
@@ -177,7 +225,6 @@ pub fn estimate_taxes(
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -193,7 +240,7 @@ pub fn estimate_taxes(
         };
         for lot in queue {
             let gain = (price - lot.price) * lot.quantity;
-            if (today - lot.acquired).num_days() > LONG_TERM_DAYS {
+            if is_long_term(lot.acquired, today) {
                 unrealized_long_term += gain;
             } else {
                 unrealized_short_term += gain;
@@ -291,6 +338,83 @@ mod tests {
         assert!((tax.realized_long_term - 500.0).abs() < 1e-6);
         assert_eq!(tax.estimated_tax(), 0.0);
         assert!(tax.has_long_term());
+    }
+
+    #[test]
+    fn a_sale_on_the_anniversary_is_short_term_even_across_a_leap_day() {
+        // 2023-03-01 to 2024-03-01 is 366 days but exactly one year: short-term.
+        let on_anniversary = vec![
+            fill("AAA", "buy", 10.0, 100.0, "2023-03-01"),
+            fill("AAA", "sell", 10.0, 150.0, "2024-03-01"),
+        ];
+        let tax = estimate_taxes(&on_anniversary, &[], "2024-06-15", TEST_RATE).unwrap();
+        assert!((tax.realized_short_term - 500.0).abs() < 1e-6);
+        assert_eq!(tax.realized_long_term, 0.0);
+        // The day after is long-term.
+        let day_after = vec![
+            fill("AAA", "buy", 10.0, 100.0, "2023-03-01"),
+            fill("AAA", "sell", 10.0, 150.0, "2024-03-02"),
+        ];
+        let tax = estimate_taxes(&day_after, &[], "2024-06-15", TEST_RATE).unwrap();
+        assert_eq!(tax.realized_short_term, 0.0);
+        assert!((tax.realized_long_term - 500.0).abs() < 1e-6);
+        // Open lots use the same rule against today.
+        let open = vec![fill("AAA", "buy", 10.0, 100.0, "2025-06-15")];
+        let held = vec![position("AAA", 10.0, 110.0)];
+        let tax = estimate_taxes(&open, &held, "2026-06-15", TEST_RATE).unwrap();
+        assert!((tax.unrealized_short_term - 100.0).abs() < 1e-6);
+        let tax = estimate_taxes(&open, &held, "2026-06-16", TEST_RATE).unwrap();
+        assert!((tax.unrealized_long_term - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_same_day_sell_listed_before_its_buy_still_finds_the_lot() {
+        // Newest first, as some brokers list fills.
+        let fills = vec![
+            fill("AAA", "sell", 10.0, 120.0, "2026-04-01"),
+            fill("AAA", "buy", 10.0, 100.0, "2026-04-01"),
+        ];
+        let positions = vec![position("AAA", 0.0, 130.0)];
+        let tax = estimate_taxes(&fills, &positions, "2026-06-15", TEST_RATE).unwrap();
+        assert!((tax.realized_short_term - 200.0).abs() < 1e-6);
+        assert_eq!(tax.unrealized_short_term, 0.0); // no lot left open
+    }
+
+    #[test]
+    fn reads_sides_in_any_case_and_dates_from_timestamps() {
+        let fills = vec![
+            fill("AAA", "Buy", 10.0, 100.0, "2026-02-01T14:30:00Z"),
+            fill("AAA", "SELL", 4.0, 110.0, "2026-03-01T15:00:00Z"),
+            fill("AAA", "sell_short", 6.0, 120.0, "2026-04-01"),
+            fill("AAA", "transfer", 99.0, 1.0, "2026-04-02"),
+            fill("AAA", "buy", 99.0, 1.0, "April 3"),
+        ];
+        let tax = estimate_taxes(&fills, &[], "2026-06-15", TEST_RATE).unwrap();
+        // 4 × 10 + 6 × 20; the last two fills are unreadable and skipped.
+        assert!((tax.realized_short_term - 160.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn total_tax_nets_a_loss_on_one_side_against_a_gain_on_the_other() {
+        let at = |short: f64, long: f64| TaxEstimate {
+            year: 2026,
+            realized_short_term: short,
+            realized_long_term: long,
+            unrealized_short_term: 0.0,
+            unrealized_long_term: 0.0,
+            short_term_rate: TEST_RATE,
+        };
+        // A 500 long-term loss offsets short-term gains: 500 left, short-term.
+        let t = at(1_000.0, -500.0);
+        assert!((t.total_tax_if_liquidated(0.15) - 175.0).abs() < 1e-6);
+        assert!((t.effective_rate(0.15) - 0.35).abs() < 1e-6);
+        // A 1,000 short-term loss offsets long-term gains: 500 left, long-term.
+        let t = at(-1_000.0, 1_500.0);
+        assert!((t.total_tax_if_liquidated(0.15) - 75.0).abs() < 1e-6);
+        assert!((t.effective_rate(0.15) - 0.15).abs() < 1e-6);
+        // Losses on both sides stay negative: the value of harvesting them.
+        let t = at(-100.0, -100.0);
+        assert!((t.total_tax_if_liquidated(0.15) - -50.0).abs() < 1e-6);
     }
 
     #[test]
