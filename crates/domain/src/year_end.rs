@@ -54,15 +54,14 @@ pub struct Close<'a> {
 /// first close on record when the account began during the year. `None` when
 /// there is no close to measure from.
 ///
-/// `closes` must be oldest first, all before `now`. That is the reverse of the
-/// crate's daily price bars, which are newest first.
+/// `closes` may come in any order: the base is picked by date.
 pub fn year_gain(year: i32, closes: &[Close], now: Close) -> Option<f64> {
     let year_start = format!("{year:04}-01-01");
     let base = closes
         .iter()
-        .rev()
-        .find(|c| c.day < year_start.as_str())
-        .or_else(|| closes.first())?;
+        .filter(|c| c.day < year_start.as_str())
+        .max_by_key(|c| c.day)
+        .or_else(|| closes.iter().min_by_key(|c| c.day))?;
     Some((now.equity - now.invested) - (base.equity - base.invested))
 }
 
@@ -283,6 +282,10 @@ mod tests {
         let now = close("2026-12-22", 145_000.0, 86_000.0);
         // 145 - 100 = 45 more equity, of which a net 6 was money moved in.
         assert_eq!(year_gain(2026, &closes, now), Some(39_000.0));
+        // Newest first, like the daily bars, gives the same answer.
+        let mut newest_first = closes;
+        newest_first.reverse();
+        assert_eq!(year_gain(2026, &newest_first, now), Some(39_000.0));
     }
 
     #[test]
@@ -291,6 +294,12 @@ mod tests {
         let now = close("2026-12-22", 130_000.0, 100_000.0);
         assert_eq!(year_gain(2026, &closes, now), Some(30_000.0));
         assert_eq!(year_gain(2026, &[], now), None);
+        // The earliest close is the base, whatever the order.
+        let closes = [
+            close("2026-05-01", 115_000.0, 100_000.0),
+            close("2026-02-02", 100_000.0, 100_000.0),
+        ];
+        assert_eq!(year_gain(2026, &closes, now), Some(30_000.0));
     }
 
     #[test]

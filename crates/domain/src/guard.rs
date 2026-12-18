@@ -61,8 +61,11 @@ impl DrawdownGuard {
                 self.scale
             ));
         }
-        if self.safe_symbol.trim().is_empty() {
-            return Err("drawdown_guard safe_symbol must not be empty".to_string());
+        let symbol = &self.safe_symbol;
+        if symbol.is_empty() || !symbol.chars().all(|c| c.is_ascii_uppercase() || c == '.') {
+            return Err(format!(
+                "drawdown_guard safe_symbol must be a ticker like \"BIL\" (got {symbol:?})"
+            ));
         }
         Ok(())
     }
@@ -251,9 +254,15 @@ mod tests {
         g = guard();
         g.scale = dec!(1);
         assert!(g.validate().is_err());
+        // Spaces or lowercase would never match the ticker in a target.
+        for bad in ["", " ", " SAFE", "SAFE ", "safe"] {
+            g = guard();
+            g.safe_symbol = bad.to_string();
+            assert!(g.validate().is_err(), "{bad:?}");
+        }
         g = guard();
-        g.safe_symbol = " ".to_string();
-        assert!(g.validate().is_err());
+        g.safe_symbol = "BRK.B".to_string();
+        assert!(g.validate().is_ok());
     }
 
     #[test]
