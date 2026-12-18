@@ -53,6 +53,9 @@ pub struct Close<'a> {
 /// is not a loss. Measured from the last close of the prior year, or from the
 /// first close on record when the account began during the year. `None` when
 /// there is no close to measure from.
+///
+/// `closes` must be oldest first, all before `now`. That is the reverse of the
+/// crate's daily price bars, which are newest first.
 pub fn year_gain(year: i32, closes: &[Close], now: Close) -> Option<f64> {
     let year_start = format!("{year:04}-01-01");
     let base = closes
