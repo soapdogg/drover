@@ -79,21 +79,27 @@ impl TaxEstimate {
     /// `long_term_rate`. Unlike [`Self::tax_if_liquidated`], this doesn't drop the
     /// long-term component.
     ///
-    /// A net loss on one side offsets a net gain on the other first, as on a tax
-    /// return, and what remains is taxed at the rate of the larger side. Negative
-    /// when the whole book is at a loss.
+    /// A loss on one side offsets a gain on the other first, as on a tax return,
+    /// and a net gain that remains is taxed at the rate of the side it comes
+    /// from. A net loss is negative: it offsets ordinary income, so it is valued
+    /// at the short-term rate (the yearly cap on that deduction and loss
+    /// carry-forward are not modeled).
     pub fn total_tax_if_liquidated(&self, long_term_rate: f64) -> f64 {
         let short = self.realized_short_term + self.unrealized_short_term;
         let long = self.realized_long_term + self.unrealized_long_term;
-        if short * long >= 0.0 {
+        let net = short + long;
+        if net < 0.0 {
+            return net * self.short_term_rate;
+        }
+        if short >= 0.0 && long >= 0.0 {
             return short * self.short_term_rate + long * long_term_rate;
         }
-        let rate = if short.abs() >= long.abs() {
-            self.short_term_rate
+        // Opposite signs and a net gain: the gain side sets the rate.
+        if short > 0.0 {
+            net * self.short_term_rate
         } else {
-            long_term_rate
-        };
-        (short + long) * rate
+            net * long_term_rate
+        }
     }
 
     /// Blended effective rate the tax bill would claim from total gains if
@@ -153,9 +159,10 @@ struct Lot {
 /// at each position's current price. `short_term_rate` is the marginal rate the
 /// dollar estimates are struck at. None when there are no fills.
 ///
-/// A fill's side may be in any case, and any `sell…` side (such as
-/// `sell_short`) sells. Its date may be a bare `YYYY-MM-DD` or a timestamp
-/// that starts with one. A fill with neither side nor date readable is skipped.
+/// A fill's side is `buy` or `sell`, in any case, and its date is the trade's
+/// `YYYY-MM-DD` on the exchange's calendar: a broker client converts timestamps,
+/// since a UTC date can be a day late. Other sides, including `sell_short`, are
+/// skipped (short positions are not modeled), as are fills with no readable date.
 pub fn estimate_taxes(
     fills: &[Fill],
     positions: &[Position],
@@ -172,10 +179,9 @@ pub fn estimate_taxes(
     // the oldest lots first either way; this only keeps a same-day sell from
     // finding no lot when the input lists it before its buy.
     let side_of = |fill: &Fill| {
-        let side = fill.side.to_ascii_lowercase();
-        if side == "buy" {
+        if fill.side.eq_ignore_ascii_case("buy") {
             Some(Side::Buy)
-        } else if side.starts_with("sell") {
+        } else if fill.side.eq_ignore_ascii_case("sell") {
             Some(Side::Sell)
         } else {
             None
@@ -184,8 +190,7 @@ pub fn estimate_taxes(
     let mut ordered: Vec<(NaiveDate, Side, &Fill)> = fills
         .iter()
         .filter_map(|fill| {
-            let day = fill.traded_on.get(..10)?;
-            let date = NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+            let date = NaiveDate::parse_from_str(&fill.traded_on, "%Y-%m-%d").ok()?;
             Some((date, side_of(fill)?, fill))
         })
         .collect();
@@ -381,17 +386,20 @@ mod tests {
     }
 
     #[test]
-    fn reads_sides_in_any_case_and_dates_from_timestamps() {
+    fn reads_sides_in_any_case_and_skips_what_it_cannot_read() {
         let fills = vec![
-            fill("AAA", "Buy", 10.0, 100.0, "2026-02-01T14:30:00Z"),
-            fill("AAA", "SELL", 4.0, 110.0, "2026-03-01T15:00:00Z"),
+            fill("AAA", "Buy", 10.0, 100.0, "2026-2-1"),
+            fill("AAA", "SELL", 4.0, 110.0, "2026-03-01"),
+            // A short sale doesn't close the long lot, and the cover's buy is
+            // as real as any other: neither is modeled, so the short is skipped.
             fill("AAA", "sell_short", 6.0, 120.0, "2026-04-01"),
             fill("AAA", "transfer", 99.0, 1.0, "2026-04-02"),
-            fill("AAA", "buy", 99.0, 1.0, "April 3"),
+            fill("AAA", "buy", 99.0, 1.0, "2026-04-03T14:30:00Z"),
         ];
-        let tax = estimate_taxes(&fills, &[], "2026-06-15", TEST_RATE).unwrap();
-        // 4 × 10 + 6 × 20; the last two fills are unreadable and skipped.
-        assert!((tax.realized_short_term - 160.0).abs() < 1e-6);
+        let positions = vec![position("AAA", 6.0, 100.0)];
+        let tax = estimate_taxes(&fills, &positions, "2026-06-15", TEST_RATE).unwrap();
+        assert!((tax.realized_short_term - 40.0).abs() < 1e-6); // 4 × 10
+        assert!(tax.unrealized_short_term.abs() < 1e-6); // 6 left at 100
     }
 
     #[test]
@@ -412,9 +420,13 @@ mod tests {
         let t = at(-1_000.0, 1_500.0);
         assert!((t.total_tax_if_liquidated(0.15) - 75.0).abs() < 1e-6);
         assert!((t.effective_rate(0.15) - 0.15).abs() < 1e-6);
-        // Losses on both sides stay negative: the value of harvesting them.
+        // A net loss offsets ordinary income, so it's valued at the short-term
+        // rate, whichever side it comes from.
+        let t = at(1_000.0, -1_500.0);
+        assert!((t.total_tax_if_liquidated(0.15) - -175.0).abs() < 1e-6);
+        assert_eq!(t.effective_rate(0.15), 0.0);
         let t = at(-100.0, -100.0);
-        assert!((t.total_tax_if_liquidated(0.15) - -50.0).abs() < 1e-6);
+        assert!((t.total_tax_if_liquidated(0.15) - -70.0).abs() < 1e-6);
     }
 
     #[test]
