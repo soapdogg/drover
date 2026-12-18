@@ -58,6 +58,10 @@ impl Exposure {
 }
 
 /// The exposure a symbol carries, or `None` when it isn't in the table.
+///
+/// [`crate::CASH`], the tree's symbol for uninvested cash, has no row, so it
+/// is `None` too: a caller that sorts holdings into cash and market exposure
+/// has to check for it separately.
 pub fn exposure_of(symbol: &str) -> Option<&'static Exposure> {
     EXPOSURES
         .iter()
@@ -69,11 +73,13 @@ pub fn exposure_of(symbol: &str) -> Option<&'static Exposure> {
 /// Deduplicated, because a portfolio holding both QQQ and TQQQ wants one set of
 /// Nasdaq-100 headlines rather than two.
 ///
-/// An unmapped symbol falls back to itself. That is safe in the direction that
-/// matters: an ordinary ETF or stock is its own best subject, and an unlisted
-/// leveraged fund simply returns nothing, which is a silent gap rather than
-/// headlines about the wrong thing. Mapped entries with no proxy — cash and the
-/// volatility products — are skipped outright.
+/// An unmapped symbol falls back to itself, since an ordinary ETF or stock is
+/// its own best subject. That is not safe for a geared or inverse fund missing
+/// from the table: it gets headlines about its own ticker with no inverse
+/// warning, so the table has to list every geared fund a strategy holds.
+/// [`crate::CASH`] falls back the same way and is sent as a ticker; callers
+/// leave it out. Mapped entries with no proxy (cash and the volatility
+/// products) are skipped outright.
 pub fn news_proxies_for<'a>(symbols: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut proxies: Vec<String> = Vec::new();
     for symbol in symbols {
