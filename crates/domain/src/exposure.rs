@@ -159,8 +159,9 @@ pub static EXPOSURES: &[Exposure] = &[
     cash("BIL", "Cash · 1-3mo T-bills"),
     cash("SHV", "Cash · 0-1yr Treasuries"),
     // Box-spread ETF: tracks ~T-bill returns but accrues as capital gains rather
-    // than ordinary-income dividends, so it's the tax-efficient cash sleeve. Same
-    // cash exposure as the bill funds above for allocation/leverage purposes.
+    // than ordinary-income dividends, which can make it a tax-efficient way to
+    // hold cash. Same cash exposure as the bill funds above for allocation and
+    // leverage purposes.
     cash("BOXX", "Cash · box-spread"),
     // --- Nasdaq-100 ---
     e("QQQ", "QQQ", 1.0, "Nasdaq-100"),
