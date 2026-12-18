@@ -157,7 +157,8 @@ struct Lot {
 /// Reconstructs tax lots from `fills` and reports realized gains for
 /// the tax year of `today` plus unrealized gains on the still-open lots, priced
 /// at each position's current price. `short_term_rate` is the marginal rate the
-/// dollar estimates are struck at. None when no fill can be read.
+/// dollar estimates are struck at. None when no fill can be read, or when the
+/// fills are out of order.
 ///
 /// A fill's side is `buy`, `sell` or `sell_short`, in any case, and its date is
 /// the trade's `YYYY-MM-DD` on the exchange's calendar: a broker client converts
@@ -165,9 +166,11 @@ struct Lot {
 /// no readable date are skipped. Short positions are not taxed: a short sale
 /// closes no lot, and the buy that covers it opens none.
 ///
-/// Fills replay by date. Within a day they replay in the order given, so
-/// same-day fills must come in the order they executed: a date alone can't
-/// tell a buy that opens a lot from one that covers a short.
+/// Fills replay in the order given, and each symbol's fills must come in the
+/// order they executed (symbols may interleave). A date alone can't recover
+/// that order within a day, so nothing is re-sorted; a symbol whose dates go
+/// backwards means the order is wrong, and gives no estimate rather than a
+/// wrong one.
 pub fn estimate_taxes(
     fills: &[Fill],
     positions: &[Position],
@@ -191,7 +194,7 @@ pub fn estimate_taxes(
             None
         }
     };
-    let mut ordered: Vec<(NaiveDate, Side, &Fill)> = fills
+    let ordered: Vec<(NaiveDate, Side, &Fill)> = fills
         .iter()
         .filter_map(|fill| {
             let date = NaiveDate::parse_from_str(&fill.traded_on, "%Y-%m-%d").ok()?;
@@ -201,8 +204,14 @@ pub fn estimate_taxes(
     if ordered.is_empty() {
         return None;
     }
-    // Stable: same-day fills keep their execution order.
-    ordered.sort_by_key(|(date, _, _)| *date);
+    let mut last_date: BTreeMap<&str, NaiveDate> = BTreeMap::new();
+    for (date, _, fill) in &ordered {
+        let last = last_date.entry(fill.symbol.as_str()).or_insert(*date);
+        if date < last {
+            return None;
+        }
+        *last = *date;
+    }
 
     let mut lots: BTreeMap<String, VecDeque<Lot>> = BTreeMap::new();
     // Shares sold short and not yet covered, per symbol.
@@ -392,18 +401,29 @@ mod tests {
     }
 
     #[test]
-    fn days_replay_in_date_order_and_fills_within_a_day_in_the_order_given() {
-        // Days out of order, same day in execution order: buy, sell, short.
+    fn fills_replay_in_the_order_given_and_symbols_may_interleave() {
+        // Each symbol in execution order: buy, sell, short, then the cover.
         let fills = vec![
-            fill("AAA", "buy", 5.0, 105.0, "2026-04-02"), // covers the short
+            fill("BBB", "buy", 1.0, 10.0, "2026-05-01"),
             fill("AAA", "buy", 10.0, 100.0, "2026-04-01"),
             fill("AAA", "sell", 10.0, 110.0, "2026-04-01"),
             fill("AAA", "sell_short", 5.0, 110.0, "2026-04-01"),
+            fill("AAA", "buy", 5.0, 105.0, "2026-04-02"), // covers the short
         ];
-        let positions = vec![position("AAA", 0.0, 130.0)];
+        let positions = vec![position("AAA", 0.0, 130.0), position("BBB", 1.0, 12.0)];
         let tax = estimate_taxes(&fills, &positions, "2026-06-15", TEST_RATE).unwrap();
         assert!((tax.realized_short_term - 100.0).abs() < 1e-6); // 10 × 10
-        assert_eq!(tax.unrealized_short_term, 0.0); // the cover opened no lot
+        assert!((tax.unrealized_short_term - 2.0).abs() < 1e-6); // BBB only
+    }
+
+    #[test]
+    fn a_symbol_going_back_in_time_gives_no_estimate() {
+        // Newest first: the reversed order would drop the sale silently.
+        let fills = vec![
+            fill("AAA", "sell", 10.0, 120.0, "2026-04-02"),
+            fill("AAA", "buy", 10.0, 100.0, "2026-04-01"),
+        ];
+        assert!(estimate_taxes(&fills, &[], "2026-06-15", TEST_RATE).is_none());
     }
 
     #[test]
