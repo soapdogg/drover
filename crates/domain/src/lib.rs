@@ -12,6 +12,7 @@ pub mod guard;
 pub mod indicators;
 pub(crate) mod lookback;
 pub mod model;
+pub mod tax;
 pub mod tree;
 pub mod year_end;
 
