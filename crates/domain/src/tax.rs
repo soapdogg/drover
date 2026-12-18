@@ -139,9 +139,11 @@ pub fn format_rate_label(rate: f64) -> String {
     format!("{}%", trimmed.trim_end_matches('0').trim_end_matches('.'))
 }
 
-/// A fill's direction. Buys order before sells on the same day.
+/// A fill's direction, in the order fills replay within a day: a short opens
+/// before a buy can cover it, and buys come before sells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Side {
+    SellShort,
     Buy,
     Sell,
 }
@@ -157,12 +159,13 @@ struct Lot {
 /// same-day sells) and reports realized gains for
 /// the tax year of `today` plus unrealized gains on the still-open lots, priced
 /// at each position's current price. `short_term_rate` is the marginal rate the
-/// dollar estimates are struck at. None when there are no fills.
+/// dollar estimates are struck at. None when no fill can be read.
 ///
-/// A fill's side is `buy` or `sell`, in any case, and its date is the trade's
-/// `YYYY-MM-DD` on the exchange's calendar: a broker client converts timestamps,
-/// since a UTC date can be a day late. Other sides, including `sell_short`, are
-/// skipped (short positions are not modeled), as are fills with no readable date.
+/// A fill's side is `buy`, `sell` or `sell_short`, in any case, and its date is
+/// the trade's `YYYY-MM-DD` on the exchange's calendar: a broker client converts
+/// timestamps, since a UTC date can be a day late. Fills with another side or
+/// no readable date are skipped. Short positions are not taxed: a short sale
+/// closes no lot, and the buy that covers it opens none.
 pub fn estimate_taxes(
     fills: &[Fill],
     positions: &[Position],
@@ -183,6 +186,8 @@ pub fn estimate_taxes(
             Some(Side::Buy)
         } else if fill.side.eq_ignore_ascii_case("sell") {
             Some(Side::Sell)
+        } else if fill.side.eq_ignore_ascii_case("sell_short") {
+            Some(Side::SellShort)
         } else {
             None
         }
@@ -194,20 +199,34 @@ pub fn estimate_taxes(
             Some((date, side_of(fill)?, fill))
         })
         .collect();
+    if ordered.is_empty() {
+        return None;
+    }
     ordered.sort_by_key(|(date, side, _)| (*date, *side));
 
     let mut lots: BTreeMap<String, VecDeque<Lot>> = BTreeMap::new();
+    // Shares sold short and not yet covered, per symbol.
+    let mut short: BTreeMap<&str, f64> = BTreeMap::new();
     let mut realized_short_term = 0.0;
     let mut realized_long_term = 0.0;
 
     for (date, side, fill) in ordered {
         let queue = lots.entry(fill.symbol.clone()).or_default();
         match side {
-            Side::Buy => queue.push_back(Lot {
-                quantity: fill.quantity,
-                price: fill.price,
-                acquired: date,
-            }),
+            Side::SellShort => *short.entry(fill.symbol.as_str()).or_default() += fill.quantity,
+            Side::Buy => {
+                let open_short = short.entry(fill.symbol.as_str()).or_default();
+                let covered = fill.quantity.min(*open_short);
+                *open_short -= covered;
+                let quantity = fill.quantity - covered;
+                if quantity > 1e-9 {
+                    queue.push_back(Lot {
+                        quantity,
+                        price: fill.price,
+                        acquired: date,
+                    });
+                }
+            }
             Side::Sell => {
                 let mut remaining = fill.quantity;
                 while remaining > 1e-9 {
@@ -390,9 +409,6 @@ mod tests {
         let fills = vec![
             fill("AAA", "Buy", 10.0, 100.0, "2026-2-1"),
             fill("AAA", "SELL", 4.0, 110.0, "2026-03-01"),
-            // A short sale doesn't close the long lot, and the cover's buy is
-            // as real as any other: neither is modeled, so the short is skipped.
-            fill("AAA", "sell_short", 6.0, 120.0, "2026-04-01"),
             fill("AAA", "transfer", 99.0, 1.0, "2026-04-02"),
             fill("AAA", "buy", 99.0, 1.0, "2026-04-03T14:30:00Z"),
         ];
@@ -400,6 +416,29 @@ mod tests {
         let tax = estimate_taxes(&fills, &positions, "2026-06-15", TEST_RATE).unwrap();
         assert!((tax.realized_short_term - 40.0).abs() < 1e-6); // 4 × 10
         assert!(tax.unrealized_short_term.abs() < 1e-6); // 6 left at 100
+                                                         // Fills given but none readable: no estimate, not a zero one.
+        let unreadable = vec![fill("AAA", "buy", 10.0, 100.0, "2026-04-03T14:30:00Z")];
+        assert!(estimate_taxes(&unreadable, &positions, "2026-06-15", TEST_RATE).is_none());
+    }
+
+    #[test]
+    fn a_short_and_its_cover_leave_the_long_lots_alone() {
+        let fills = vec![
+            fill("AAA", "buy", 10.0, 50.0, "2026-01-05"),
+            // Short 5 and cover them: neither touches the 10 @ 50 lot.
+            fill("AAA", "sell_short", 5.0, 120.0, "2026-02-02"),
+            fill("AAA", "buy", 5.0, 100.0, "2026-03-02"),
+            // A buy beyond the short opens a lot for the rest only.
+            fill("AAA", "sell_short", 3.0, 90.0, "2026-04-01"),
+            fill("AAA", "buy", 8.0, 80.0, "2026-04-01"),
+            fill("AAA", "sell", 12.0, 95.0, "2026-05-01"),
+        ];
+        let positions = vec![position("AAA", 3.0, 100.0)];
+        let tax = estimate_taxes(&fills, &positions, "2026-06-15", TEST_RATE).unwrap();
+        // Sells 10 @ 50 (+450) then 2 of the 5 @ 80 (+30).
+        assert!((tax.realized_short_term - 480.0).abs() < 1e-6);
+        // 3 @ 80 left, now at 100.
+        assert!((tax.unrealized_short_term - 60.0).abs() < 1e-6);
     }
 
     #[test]
