@@ -3,24 +3,51 @@
 //! Bars are descending: `bars[0]` is the most recent close. Every function is
 //! pure. The ones that index into the bars panic when there aren't enough of
 //! them; callers fetch enough history first.
+//!
+//! `sma` and `roc` are computed by TA-Lib (the `ta-lib` crate).
 
 use crate::model::AggregateBar;
+use ta_lib::{Core, OutRange, RetCode};
 
 const DOUBLE_EQUALS_TOLERANCE: f64 = 0.00001;
 
-/// Simple moving average of the `period` most recent closes.
+/// The value TA-Lib computes at the last element of `series`, or `NaN` when it
+/// computes none.
+fn last_value(
+    series: &[f64],
+    compute: impl FnOnce(&Core, usize, &mut [f64]) -> Result<OutRange, RetCode>,
+) -> f64 {
+    let Some(last) = series.len().checked_sub(1) else {
+        return f64::NAN;
+    };
+    let mut out = [0.0];
+    match compute(&Core::new(), last, &mut out) {
+        Ok(range) if range.count == 1 => out[0],
+        _ => f64::NAN,
+    }
+}
+
+/// `period` as TA-Lib takes it; one too large for `i32` is out of TA-Lib's
+/// range anyway, so it maps to a value TA-Lib rejects.
+fn ta_period(period: usize) -> i32 {
+    i32::try_from(period).unwrap_or(i32::MAX)
+}
+
+/// Simple moving average of the `period` most recent closes. A period of 0,
+/// or above TA-Lib's maximum of 100000, gives `NaN`.
 ///
 /// # Panics
 /// If `bars` holds fewer than `period` bars.
 pub fn sma(bars: &[AggregateBar], period: usize) -> f64 {
-    let mut sum = 0.0;
-    for bar in &bars[..period] {
-        sum += bar.close;
-    }
-    sum / period as f64
+    // Newest first, so TA-Lib sums in the order recorded results depend on.
+    let closes: Vec<f64> = bars[..period].iter().map(|bar| bar.close).collect();
+    last_value(&closes, |core, last, out| {
+        core.sma(last, last, &closes, ta_period(period), out)
+    })
 }
 
 /// Rate of change: percent move from `period` bars ago to the latest close.
+/// A period of 0, or above TA-Lib's maximum of 100000, gives `NaN`.
 ///
 /// A close of 0 `period` bars ago gives infinity, or `NaN` if the latest
 /// close is 0 too.
@@ -29,7 +56,15 @@ pub fn sma(bars: &[AggregateBar], period: usize) -> f64 {
 /// If `bars` holds `period` bars or fewer.
 pub fn roc(bars: &[AggregateBar], period: usize) -> f64 {
     let n_periods_ago = bars[period].close;
-    (bars[0].close - n_periods_ago) / n_periods_ago * 100.0
+    if n_periods_ago == 0.0 {
+        // TA-Lib reports 0 here; keep the inf or NaN the trace marks degenerate.
+        return (bars[0].close - n_periods_ago) / n_periods_ago * 100.0;
+    }
+    let closes: Vec<f64> = bars[..=period].iter().rev().map(|bar| bar.close).collect();
+    // ROCP is (close - old) / old: times 100, the zero-close formula above, to the bit.
+    last_value(&closes, |core, last, out| {
+        core.rocp(last, last, &closes, ta_period(period), out)
+    }) * 100.0
 }
 
 /// Close price `offset` bars ago (0 = most recent).
@@ -44,8 +79,7 @@ pub fn close(bars: &[AggregateBar], offset: usize) -> f64 {
 /// [`roc`], with the same zero-close and panic behavior; strategies name it
 /// separately, so it stays a separate function.
 pub fn cumulative_return(bars: &[AggregateBar], period: usize) -> f64 {
-    let lookback = bars[period].close;
-    (bars[0].close - lookback) / lookback * 100.0
+    roc(bars, period)
 }
 
 /// Mean of the `period` most recent daily close-to-close returns, in percent.
