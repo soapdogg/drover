@@ -7,6 +7,7 @@
 
 pub mod allocation;
 pub mod broker;
+pub mod exposure;
 pub mod indicators;
 pub(crate) mod lookback;
 pub mod model;
