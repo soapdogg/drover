@@ -170,7 +170,8 @@ struct Lot {
 /// order they executed (symbols may interleave). A date alone can't recover
 /// that order within a day, so nothing is re-sorted; a symbol whose dates go
 /// backwards means the order is wrong, and gives no estimate rather than a
-/// wrong one.
+/// wrong one. That drops the whole estimate, not just that symbol: a partial
+/// one would understate the tax without saying so.
 pub fn estimate_taxes(
     fills: &[Fill],
     positions: &[Position],
