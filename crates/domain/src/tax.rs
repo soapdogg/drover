@@ -139,9 +139,8 @@ pub fn format_rate_label(rate: f64) -> String {
     format!("{}%", trimmed.trim_end_matches('0').trim_end_matches('.'))
 }
 
-/// A fill's direction, in the order fills replay within a day: a short opens
-/// before a buy can cover it, and buys come before sells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// A fill's direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
     SellShort,
     Buy,
@@ -155,8 +154,7 @@ struct Lot {
     acquired: NaiveDate,
 }
 
-/// Reconstructs tax lots from `fills` (any order: same-day buys replay before
-/// same-day sells) and reports realized gains for
+/// Reconstructs tax lots from `fills` and reports realized gains for
 /// the tax year of `today` plus unrealized gains on the still-open lots, priced
 /// at each position's current price. `short_term_rate` is the marginal rate the
 /// dollar estimates are struck at. None when no fill can be read.
@@ -166,6 +164,10 @@ struct Lot {
 /// timestamps, since a UTC date can be a day late. Fills with another side or
 /// no readable date are skipped. Short positions are not taxed: a short sale
 /// closes no lot, and the buy that covers it opens none.
+///
+/// Fills replay by date. Within a day they replay in the order given, so
+/// same-day fills must come in the order they executed: a date alone can't
+/// tell a buy that opens a lot from one that covers a short.
 pub fn estimate_taxes(
     fills: &[Fill],
     positions: &[Position],
@@ -178,9 +180,6 @@ pub fn estimate_taxes(
     let today = NaiveDate::parse_from_str(today, "%Y-%m-%d").ok()?;
     let year = today.year();
 
-    // Fills carry only a date, so on a day with both, buys go first. FIFO sells
-    // the oldest lots first either way; this only keeps a same-day sell from
-    // finding no lot when the input lists it before its buy.
     let side_of = |fill: &Fill| {
         if fill.side.eq_ignore_ascii_case("buy") {
             Some(Side::Buy)
@@ -202,7 +201,8 @@ pub fn estimate_taxes(
     if ordered.is_empty() {
         return None;
     }
-    ordered.sort_by_key(|(date, side, _)| (*date, *side));
+    // Stable: same-day fills keep their execution order.
+    ordered.sort_by_key(|(date, _, _)| *date);
 
     let mut lots: BTreeMap<String, VecDeque<Lot>> = BTreeMap::new();
     // Shares sold short and not yet covered, per symbol.
@@ -392,16 +392,18 @@ mod tests {
     }
 
     #[test]
-    fn a_same_day_sell_listed_before_its_buy_still_finds_the_lot() {
-        // Newest first, as some brokers list fills.
+    fn days_replay_in_date_order_and_fills_within_a_day_in_the_order_given() {
+        // Days out of order, same day in execution order: buy, sell, short.
         let fills = vec![
-            fill("AAA", "sell", 10.0, 120.0, "2026-04-01"),
+            fill("AAA", "buy", 5.0, 105.0, "2026-04-02"), // covers the short
             fill("AAA", "buy", 10.0, 100.0, "2026-04-01"),
+            fill("AAA", "sell", 10.0, 110.0, "2026-04-01"),
+            fill("AAA", "sell_short", 5.0, 110.0, "2026-04-01"),
         ];
         let positions = vec![position("AAA", 0.0, 130.0)];
         let tax = estimate_taxes(&fills, &positions, "2026-06-15", TEST_RATE).unwrap();
-        assert!((tax.realized_short_term - 200.0).abs() < 1e-6);
-        assert_eq!(tax.unrealized_short_term, 0.0); // no lot left open
+        assert!((tax.realized_short_term - 100.0).abs() < 1e-6); // 10 × 10
+        assert_eq!(tax.unrealized_short_term, 0.0); // the cover opened no lot
     }
 
     #[test]
