@@ -87,15 +87,7 @@ impl SecretsResolver {
             .with_decryption(true)
             .send()
             .await
-            // The SDK error's own Display is only its kind ("service error");
-            // DisplayErrorContext adds the cause, such as ParameterNotFound or
-            // AccessDeniedException.
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "SSM get_parameter {param_name} failed: {}",
-                    aws_sdk_ssm::error::DisplayErrorContext(&e)
-                )
-            })?;
+            .map_err(|e| anyhow::anyhow!("SSM get_parameter {param_name} failed: {e}"))?;
 
         response
             .parameter
