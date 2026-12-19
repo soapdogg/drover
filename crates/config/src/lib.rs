@@ -181,6 +181,17 @@ impl StrategiesFile {
             if strategy.name.trim().is_empty() {
                 return Err(ConfigError::Invalid("strategy with empty name".to_string()));
             }
+            // The name keys stored state and schedules, so "A" and "A " must
+            // not both pass as different strategies.
+            if strategy.name.trim() != strategy.name {
+                return Err(ConfigError::Invalid(format!(
+                    "strategy name {:?} has leading or trailing spaces",
+                    strategy.name
+                )));
+            }
+            for symbol in &strategy.symbols {
+                check_ticker(symbol, &strategy.name)?;
+            }
             if !names.insert(&strategy.name) {
                 return Err(ConfigError::Invalid(format!(
                     "duplicate strategy name {}",
@@ -236,6 +247,9 @@ fn validate_node(node: &Node, strategy: &str) -> Result<(), ConfigError> {
                 )));
             }
             for (symbol, weight) in &n.weights {
+                if symbol != domain::CASH {
+                    check_ticker(symbol, strategy)?;
+                }
                 if *weight < Decimal::ZERO {
                     return Err(ConfigError::Invalid(format!(
                         "{strategy}: negative weight for {symbol}"
@@ -275,6 +289,14 @@ fn validate_node(node: &Node, strategy: &str) -> Result<(), ConfigError> {
                     )));
                 }
                 validate_node(&component.node, strategy)?;
+            }
+            // Components are added up as given, not normalized, so weights
+            // that don't sum to 1 would over- or under-invest the account.
+            let sum: Decimal = n.components.iter().map(|c| c.weight).sum();
+            if (sum.to_f64().unwrap_or(0.0) - 1.0).abs() > 1e-6 {
+                return Err(ConfigError::Invalid(format!(
+                    "{strategy}: blend component weights must sum to 1.0, got {sum}"
+                )));
             }
         }
         Node::InverseVol(n) => {
@@ -337,6 +359,18 @@ fn validate_history(node: &Node, strategy: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// A ticker is uppercase letters and dots (`BRK.B`), the same rule the drawdown
+/// guard and year-end stop apply: anything else would never match the
+/// broker's symbols.
+fn check_ticker(symbol: &str, strategy: &str) -> Result<(), ConfigError> {
+    if symbol.is_empty() || !symbol.chars().all(|c| c.is_ascii_uppercase() || c == '.') {
+        return Err(ConfigError::Invalid(format!(
+            "{strategy}: {symbol:?} is not a ticker like \"SPY\""
+        )));
+    }
+    Ok(())
+}
+
 fn validate_operand(operand: &domain::tree::Operand, strategy: &str) -> Result<(), ConfigError> {
     use domain::tree::Operand;
     if let Operand::Indicator {
@@ -345,11 +379,7 @@ fn validate_operand(operand: &domain::tree::Operand, strategy: &str) -> Result<(
         period,
     } = operand
     {
-        if symbol.trim().is_empty() {
-            return Err(ConfigError::Invalid(format!(
-                "{strategy}: operand with empty symbol"
-            )));
-        }
+        check_ticker(symbol, strategy)?;
         let needs_positive_period = !matches!(indicator, IndicatorKind::Close);
         if needs_positive_period && *period == 0 {
             return Err(ConfigError::Invalid(format!(
@@ -605,6 +635,47 @@ mod tests {
             !file.strategies[0].live,
             "the example must stay on the paper endpoint"
         );
+    }
+
+    #[test]
+    fn rejects_a_blend_whose_weights_do_not_sum_to_one() {
+        let blend = |a: &str, b: &str| {
+            with_then(&format!(
+                r#"{{ "type": "blend", "components": [
+                     {{ "weight": {a}, "node": {{ "type": "weights", "weights": {{ "AAA": 1.0 }} }} }},
+                     {{ "weight": {b}, "node": {{ "type": "weights", "weights": {{ "BBB": 1.0 }} }} }} ] }}"#
+            ))
+        };
+        assert!(StrategiesFile::parse(&blend("0.6", "0.4")).is_ok());
+        assert!(StrategiesFile::parse(&blend("0.6", "0.6")).is_err());
+        assert!(StrategiesFile::parse(&blend("0.3", "0.3")).is_err());
+    }
+
+    #[test]
+    fn rejects_symbols_that_are_not_tickers() {
+        for bad in ["aaa", " AAA", "AAA ", ""] {
+            let leaf = VALID.replace(r#"{ "AAA": 1.0 }"#, &format!(r#"{{ "{bad}": 1.0 }}"#));
+            assert!(StrategiesFile::parse(&leaf).is_err(), "leaf {bad:?}");
+            let operand = VALID.replace(
+                r#""indicator": "sma", "symbol": "AAA""#,
+                &format!(r#""indicator": "sma", "symbol": "{bad}""#),
+            );
+            assert!(StrategiesFile::parse(&operand).is_err(), "operand {bad:?}");
+            let extra = VALID.replace(
+                r#""live": false,"#,
+                &format!(r#""live": false, "symbols": ["{bad}"],"#),
+            );
+            assert!(StrategiesFile::parse(&extra).is_err(), "extra {bad:?}");
+        }
+        // Dots and cash are fine.
+        let ok = VALID.replace(r#"{ "AAA": 1.0 }"#, r#"{ "BRK.B": 0.5, "CASH": 0.5 }"#);
+        assert!(StrategiesFile::parse(&ok).is_ok());
+    }
+
+    #[test]
+    fn rejects_a_name_with_surrounding_spaces() {
+        let json = VALID.replace(r#""name": "Example""#, r#""name": "Example ""#);
+        assert!(StrategiesFile::parse(&json).is_err());
     }
 
     #[test]
