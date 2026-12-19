@@ -8,10 +8,14 @@
 pub mod allocation;
 pub mod broker;
 pub mod cash;
+pub mod exposure;
+pub mod guard;
 pub mod indicators;
 pub(crate) mod lookback;
 pub mod model;
+pub mod tax;
 pub mod tree;
+pub mod year_end;
 
 pub use model::{
     Account, AggregateBar, BarsBySymbol, PortfolioAllocation, Position, TargetAllocation, CASH,

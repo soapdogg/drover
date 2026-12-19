@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "strategies": [
+    {
+      "name": "Example",
+      "description": "Textbook 200-day trend filter with an overbought (RSI above 70) step aside to T-bills. A demonstration of the tree DSL, not a recommendation — replace it in strategies.json (gitignored). See the README for what each field below means; note that live:false is Alpaca's paper endpoint.",
+      "live": false,
+      "credentials": {
+        "key_param": "/drover/example/alpaca-key",
+        "secret_param": "/drover/example/alpaca-secret"
+      },
+      "snapshot": {
+        "rolling_invested_baseline": 10000.0
+      },
+      "report": {
+        "enabled": true,
+        "email_to": ["you@example.com"],
+        "short_term_tax_rate": 0.37
+      },
+      "rebalance": "on_change",
+      "allocation": {
+        "type": "if_any",
+        "any": [
+          {
+            "left": { "indicator": "rsi", "symbol": "SPY", "period": 14 },
+            "op": ">",
+            "right": { "const": 70 }
+          }
+        ],
+        "then": { "type": "weights", "weights": { "BIL": 1.0 } },
+        "else": {
+          "type": "if",
+          "left": { "indicator": "close", "symbol": "SPY", "period": 0 },
+          "op": ">",
+          "right": { "indicator": "sma", "symbol": "SPY", "period": 200 },
+          "then": {
+            "type": "blend",
+            "components": [
+              { "weight": 0.6, "node": { "type": "weights", "weights": { "SPY": 1.0 } } },
+              { "weight": 0.4, "node": { "type": "weights", "weights": { "QQQ": 1.0 } } }
+            ]
+          },
+          "else": { "type": "weights", "weights": { "BIL": 1.0 } }
+        }
+      }
+    }
+  ]
+}
