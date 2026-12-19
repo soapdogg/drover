@@ -7,6 +7,7 @@
 
 pub mod allocation;
 pub mod broker;
+pub mod cash;
 pub mod exposure;
 pub mod guard;
 pub mod indicators;

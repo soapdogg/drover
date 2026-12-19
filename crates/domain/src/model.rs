@@ -52,15 +52,6 @@ pub struct Fill {
     pub traded_on: String,
 }
 
-/// Money moved into or out of the account from outside: a deposit is positive,
-/// a withdrawal negative. `created_at` is the broker's RFC 3339 timestamp for
-/// when it was booked.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CashFlow {
-    pub created_at: String,
-    pub amount: f64,
-}
-
 /// Strategy output: symbol -> weight in [0, 1].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetAllocation {
