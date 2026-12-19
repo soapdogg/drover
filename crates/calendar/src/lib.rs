@@ -38,27 +38,45 @@ pub enum SkipReason {
     EarlyTriggerOnNormalDay,
     /// The normal trigger fired, but today closes early.
     NormalTriggerOnEarlyDay,
+    /// Today's close is neither [`EARLY_CLOSE`] nor [`NORMAL_CLOSE`], so neither
+    /// trigger can be matched to it. Skipping misses a day; letting both
+    /// through would trade twice.
+    UnknownClose,
+    /// The trigger is neither [`EARLY`] nor [`NORMAL`].
+    UnknownTrigger,
 }
 
-/// Exactly one of the EARLY/NORMAL triggers proceeds on any given trading day.
+/// At most one of the [`EARLY`] and [`NORMAL`] triggers proceeds on any given
+/// trading day: the one matching today's close. Anything unexpected, an
+/// unknown trigger or a close that is neither time, proceeds with neither.
 pub fn should_execute(calendar: &CloseHours, trigger: &str, today: &str) -> Result<(), SkipReason> {
-    let today_hours = match calendar.get(today) {
-        None => {
-            tracing::info!("Today is a holiday, no more processing!");
-            return Err(SkipReason::Holiday);
-        }
-        Some(hours) => hours,
+    let Some(close) = calendar.get(today) else {
+        tracing::info!("Today is a holiday, no more processing!");
+        return Err(SkipReason::Holiday);
     };
-
-    if today_hours == NORMAL_CLOSE && trigger.contains(EARLY) {
-        tracing::info!("This is the early trigger on a normal trading day, no more processing!");
-        return Err(SkipReason::EarlyTriggerOnNormalDay);
+    match (trigger, close.as_str()) {
+        (EARLY, EARLY_CLOSE) | (NORMAL, NORMAL_CLOSE) => Ok(()),
+        (EARLY, NORMAL_CLOSE) => {
+            tracing::info!(
+                "This is the early trigger on a normal trading day, no more processing!"
+            );
+            Err(SkipReason::EarlyTriggerOnNormalDay)
+        }
+        (NORMAL, EARLY_CLOSE) => {
+            tracing::info!(
+                "This is the normal trigger on an early trading day, no more processing!"
+            );
+            Err(SkipReason::NormalTriggerOnEarlyDay)
+        }
+        (EARLY | NORMAL, _) => {
+            tracing::warn!("Unexpected close time {close:?} for {today}, skipping both triggers");
+            Err(SkipReason::UnknownClose)
+        }
+        _ => {
+            tracing::warn!("Unknown trigger {trigger:?}, skipping");
+            Err(SkipReason::UnknownTrigger)
+        }
     }
-    if today_hours == EARLY_CLOSE && trigger.contains(NORMAL) {
-        tracing::info!("This is the normal trigger on an early trading day, no more processing!");
-        return Err(SkipReason::NormalTriggerOnEarlyDay);
-    }
-    Ok(())
 }
 
 /// Start of the calendar window to fetch close hours for: two weeks back.
@@ -86,9 +104,10 @@ pub fn now_ny_rfc3339(now_utc: DateTime<Utc>) -> String {
 }
 
 /// How long to wait so trades go out at hh:59:48 New York (12 for EARLY, 15 for NORMAL).
-/// Returns zero when the target has already passed.
+/// Returns zero when the target has already passed. Call it only for a trigger
+/// [`should_execute`] let through; any trigger but [`NORMAL`] waits for 12.
 pub fn sleep_until_execution(now_utc: DateTime<Utc>, trigger: &str) -> Duration {
-    let target_hour = if trigger.contains(NORMAL) {
+    let target_hour = if trigger == NORMAL {
         NORMAL_EXECUTION_HOUR
     } else {
         EARLY_EXECUTION_HOUR
@@ -209,6 +228,32 @@ mod tests {
     fn runs_early_trigger_on_early_day() {
         let calendar = cal(&[("2026-11-27", EARLY_CLOSE)]);
         assert_eq!(should_execute(&calendar, EARLY, "2026-11-27"), Ok(()));
+    }
+
+    #[test]
+    fn an_unexpected_close_lets_neither_trigger_through() {
+        for close in ["14:00", "16:00:00", "4pm"] {
+            let calendar = cal(&[("2026-06-11", close)]);
+            for trigger in [EARLY, NORMAL] {
+                assert_eq!(
+                    should_execute(&calendar, trigger, "2026-06-11"),
+                    Err(SkipReason::UnknownClose),
+                    "{close} {trigger}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_exact_trigger_names_match() {
+        let calendar = cal(&[("2026-06-11", NORMAL_CLOSE)]);
+        for trigger in ["normal", "YEARLY", "CLOSE_NORMAL", "EARLY_NORMAL", ""] {
+            assert_eq!(
+                should_execute(&calendar, trigger, "2026-06-11"),
+                Err(SkipReason::UnknownTrigger),
+                "{trigger:?}"
+            );
+        }
     }
 
     #[test]
